@@ -146,7 +146,7 @@ constexpr uintptr_t SceneCamRotFlag = 0x00A0F190;         // int (file value 1, 
 constexpr uintptr_t SetMouseCursor = 0x007B3870;          // CClientExoAppInternal::SetMouseCursor (verified B11a) thiscall(app, id, a, b) RET 0xC
 
 // ---- app activation / movies (k2-activation-fix 0.3.0 / 0.4.0) ----
-constexpr uintptr_t IsMoviePlaying = 0x00740160;          // CClientExoApp::IsMoviePlaying (verified B11a) cdecl(), no args, pure query: 1 while a movie plays (WndProc 0x40A750 case 0x1c latch test)
+constexpr uintptr_t IsMoviePlaying = 0x00740160;          // CClientExoApp::IsMoviePlaying (verified B11a) thiscall(CClientExoApp* ecx = *(*AppGlobal + 4)) RET 0, pure query: 1 while a movie plays (WndProc 0x40A750 case 0x1c latch test)
 constexpr uintptr_t SoundGlobal = 0x00A1B494;             // DWORD: CExoSound* (g_pExoSound); *SoundGlobal = CExoSoundInternal* (+0x120 = m_bAppPaused, set 1 by mode 5, cleared 0 only by mode 6)
 constexpr uintptr_t SoundSetMode = 0x0070BC60;            // CExoSound::SetSoundMode (U2_map_CExoSound.tsv:27 -> GOG 0x63ac00): thiscall(CExoSound* ecx, uint32_t mode, uint32_t flag) RET 8; mode 5=deactivate, 6=activate
 

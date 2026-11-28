@@ -58,3 +58,18 @@ exclude_from_restore = []
 [[hooks.parameters]]
 source = "esp+0"
 type = "pointer"
+
+# 0.4.2: CExoMoviePlayerInternal::StopMovie (0x0040DA20, sole caller 0x0040D59F inside the movie-thread playlist
+# loop 0x0040D430; 0 indirect/vtable refs). At 0x0040DA32 StopMovie writes MOV dword ptr [EAX + 0x30], 0
+# (C7 40 30 00 00 00 00, 7 bytes), clearing IsMoviePlaying() between consecutive movies in a multi-movie playlist
+# (e.g. Ebon Hawk takeoff -> hyperspace -> Korriban landing). That lets the main thread's WaitForMovies spin loop
+# (0x00798820) exit early and run RestoreAfterMovie (0x0040BF40) -> ReCreateWindow (0x00409750) concurrently with
+# the next movie's SWMovieWindow/DirectDraw creation, invalidating the Render Window HDC (wglChoosePixelFormat
+# error 6 -> null glGetString crash at 0x004BE437). Every exit path out of the playlist loop clears [ECX + 0x30] = 0
+# unconditionally at 0x0040D623 after playlist cleanup (0x0040DFE0) and before posting 0x40A/0x1C, so NOPing the
+# premature per-movie clear at 0x0040DA32 keeps IsMoviePlaying() == 1 until the entire playlist finishes.
+[[hooks]]
+address = 0x0040DA32
+type = "simple"
+original_bytes = [0xC7, 0x40, 0x30, 0x00, 0x00, 0x00, 0x00]
+replacement_bytes = [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]

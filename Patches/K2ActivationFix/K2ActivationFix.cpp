@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include "ActivationLogic.h"
-#include "../Common/GameAddr.h"
+#include "GameAddr.h"
 
 namespace {
 
@@ -27,14 +27,19 @@ DWORD foregroundPid() {
     return processId;
 }
 
-// The engine's own latch condition (WndProc 0x40A750 case 0x1c): client DAT_00a1b4a4 exists with a non-null +4, and
-// CClientExoApp::IsMoviePlaying (0x00740160, size 22, no arguments, pure query) returns 1.
+// The engine's own latch condition (WndProc 0x40A750 case 0x1c): client DAT_00a1b4a4 exists with a non-null +4
+// (CClientExoApp*), and CClientExoApp::IsMoviePlaying (0x740160, thiscall ECX=CClientExoApp*, RET 0) returns 1.
 bool moviePlaying() {
     const uintptr_t client = *reinterpret_cast<volatile uintptr_t*>(gameaddr::AppGlobal);
-    if (client == 0 || *reinterpret_cast<volatile uintptr_t*>(client + 4) == 0) {
+    if (client == 0) {
         return false;
     }
-    return reinterpret_cast<int(__cdecl*)()>(gameaddr::IsMoviePlaying)() == 1;
+    const uintptr_t clientApp = *reinterpret_cast<volatile uintptr_t*>(client + 4);
+    if (clientApp == 0) {
+        return false;
+    }
+    return reinterpret_cast<int(__thiscall*)(void*)>(gameaddr::IsMoviePlaying)(
+        reinterpret_cast<void*>(clientApp)) == 1;
 }
 
 // WndProc entry frame as the hook delivers it: [esp+0] return address, then the stdcall arguments.
