@@ -10,7 +10,8 @@ target_versions = ["6A522E71631DCEE93467BD2010F3B23D9145326E1E2E89305F13AB104DBB
 #
 # The hook runs just before that CALL [PostMessageA] and receives a pointer to the four values the game
 # pushed (hwnd, msg, wParam, lParam). When the message is WM_ACTIVATEAPP(0, 0) and the foreground window
-# belongs to this process, it rewrites the call to PostMessageA(NULL, WM_NULL, 0, 0), a no-op, and the
+# belongs to this process, it keeps hwnd and rewrites msg to WM_NULL so PostMessageA(mainWindow, WM_NULL, 0, 0)
+# is a harmless no-op that still wakes MainWndProc on the main thread for audio-pause recovery, and the
 # stolen CALL then runs as usual. Anything else, such as the user really alt-tabbing away during the
 # movie, goes through untouched. The window procedure and Alt+Enter handling are not changed.
 [[hooks]]
@@ -35,6 +36,23 @@ address = 0x0040A750
 type = "detour"
 function = "dropForeignDeactivate"
 original_bytes = [0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x34, 0x02, 0x00, 0x00]
+exclude_from_restore = []
+
+[[hooks.parameters]]
+source = "esp+0"
+type = "pointer"
+
+# 0.4.0: MovieWndProc entry (0x0040C4A0, prologue 55 8B EC 83 EC 3C, 6 bytes, 3 whole instructions, stdcall
+# hwnd,msg,wParam,lParam at esp+4). Under Wine/Proton, SWMovieWindow can receive a spurious WM_ACTIVATEAPP(wParam=0)
+# while this process still owns the foreground. Without this hook, MovieWndProc aborts the movie via BinkPause and
+# calls MovieWindowDeactivated (0x00741250) -> CExoSound::SetSoundMode(5, 0), setting CExoSoundInternal+0x120 = 1.
+# When the movie thread's follow-up synthetic PostMessageA(WM_ACTIVATEAPP, 0, 0) is dropped at 0x0040D69E, nothing
+# ever calls SetSoundMode(6, 0), leaving all Miles streams (dialog voice, music, ambient) permanently paused.
+[[hooks]]
+address = 0x0040C4A0
+type = "detour"
+function = "dropMovieDeactivate"
+original_bytes = [0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x3C]
 exclude_from_restore = []
 
 [[hooks.parameters]]

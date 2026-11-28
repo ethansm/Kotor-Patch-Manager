@@ -1,9 +1,9 @@
 [patch]
 id = "k2-activation-fix"
 name = "K2 Activation Fix"
-version = "1.1.0"
+version = "1.2.0"
 author = "ethansm"
-description = "Fixes the hang where the load screen never goes away after a movie: ignores false app-deactivate messages while the game window owns the foreground"
+description = "Fixes the post-movie load-screen hang and stuck silent audio after movies: ignores false app-deactivate messages on the main and movie windows while the game owns the foreground, and resumes stuck audio pause state"
 
 requires = []
 requires_interfaces = []
