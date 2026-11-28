@@ -7,6 +7,13 @@ namespace actfix {
 constexpr uint32_t kWmActivateApp = 0x001C;
 constexpr uint32_t kSoundModeActivate = 6;
 constexpr uintptr_t kSoundInternalPausedOff = 0x120;
+constexpr uint32_t kMaxResumeRetries = 100;
+
+enum class ResumeAction {
+    Resume,
+    KeepPending,
+    Clear,
+};
 
 // A WM_ACTIVATEAPP(wParam==0) means "your app lost activation". Wine also sends it from the movie thread while
 // focus stays inside our own process (observed: lParam = movie thread id, e.g. 0x1ac), which latches the engine's
@@ -31,9 +38,25 @@ inline bool shouldDropMovieDeactivate(uint32_t msg, uintptr_t wParam, uint32_t f
 }
 
 // Main-thread backstop: if a dropped movie/main-window deactivate left CExoSoundInternal+0x120 (m_bAppPaused) == 1
-// while the engine app-active flag (0x00A1B4E0) is still non-zero, CExoSound::SetSoundMode(6, 0) must clear it.
+// while the engine app-active flag (0xA1B4E0) is still non-zero, CExoSound::SetSoundMode(6, 0) must clear it.
 inline bool shouldResumeStuckSound(uint32_t appActive, uintptr_t soundObj, uintptr_t soundInternal, uint32_t appPaused) {
     return appActive != 0 && soundObj != 0 && soundInternal != 0 && appPaused != 0;
+}
+
+// Main-thread retry state machine for the sound-pause backstop:
+// - appActive == 0 (real deactivate; AppActivated 0x40BCF0 recovers) or null sound pointers -> Clear at once.
+// - appPaused != 0 -> Resume (call CExoSound::SetSoundMode(6, 0) and clear pending).
+// - appPaused == 0 with retriesSoFar < maxRetries -> KeepPending (movie thread may not have written +0x120 yet);
+//   once retriesSoFar >= maxRetries -> Clear.
+inline ResumeAction nextResumeAction(uint32_t appActive, uintptr_t soundObj, uintptr_t soundInternal,
+                                     uint32_t appPaused, uint32_t retriesSoFar, uint32_t maxRetries) {
+    if (appActive == 0 || soundObj == 0 || soundInternal == 0) {
+        return ResumeAction::Clear;
+    }
+    if (appPaused != 0) {
+        return ResumeAction::Resume;
+    }
+    return (retriesSoFar < maxRetries) ? ResumeAction::KeepPending : ResumeAction::Clear;
 }
 
 }  // namespace actfix

@@ -44,8 +44,16 @@ struct WndProcFrame {
 };
 
 constexpr LONG kMaxLogged = 50;
+constexpr LONG kMaxResumeLogged = 20;
 volatile LONG g_dropped = 0;
+volatile LONG g_resumed = 0;
 volatile LONG g_resumeSoundPending = 0;
+volatile LONG g_resumeRetries = 0;
+
+void armSoundResume() {
+    InterlockedExchange(&g_resumeRetries, 0);
+    InterlockedExchange(&g_resumeSoundPending, 1);
+}
 
 void logDrop(const char* site, const MsgArgs* a, DWORD fgPid) {
     LONG n = InterlockedIncrement(&g_dropped);
@@ -62,8 +70,8 @@ void logDrop(const char* site, const MsgArgs* a, DWORD fgPid) {
 }
 
 void logSoundResume(uint32_t appActive, uint32_t appPaused) {
-    LONG n = InterlockedIncrement(&g_dropped);
-    if (n > kMaxLogged) {
+    LONG n = InterlockedIncrement(&g_resumed);
+    if (n > kMaxResumeLogged) {
         return;
     }
     FILE* f = fopen("k2-activation-fix_drops.txt", "a");
@@ -76,9 +84,10 @@ void logSoundResume(uint32_t appActive, uint32_t appPaused) {
 }
 
 // Run on the main window thread: clears CExoSoundInternal+0x120 (m_bAppPaused) via CExoSound::SetSoundMode(6, 0) if a
-// movie-window deactivate paused audio while AppActiveFlag stayed non-zero.
+// movie-window deactivate paused audio while AppActiveFlag stayed non-zero. Keeps pending across up to kMaxResumeRetries
+// main-window messages if appPaused is still 0 so a race with MovieWindowDeactivated (0x741250) is never lost.
 void maybeResumeStuckSound() {
-    if (InterlockedExchange(&g_resumeSoundPending, 0) == 0) {
+    if (InterlockedCompareExchange(&g_resumeSoundPending, 0, 0) == 0) {
         return;
     }
     const uint32_t appActive = *reinterpret_cast<volatile uint32_t*>(gameaddr::AppActiveFlag);
@@ -87,13 +96,21 @@ void maybeResumeStuckSound() {
     const uint32_t appPaused = (soundInternal != 0)
         ? *reinterpret_cast<volatile uint32_t*>(soundInternal + actfix::kSoundInternalPausedOff)
         : 0;
-    if (!actfix::shouldResumeStuckSound(appActive, soundObj, soundInternal, appPaused)) {
+    const uint32_t retries = static_cast<uint32_t>(InterlockedCompareExchange(&g_resumeRetries, 0, 0));
+    const actfix::ResumeAction action = actfix::nextResumeAction(
+        appActive, soundObj, soundInternal, appPaused, retries, actfix::kMaxResumeRetries);
+    if (action == actfix::ResumeAction::KeepPending) {
+        InterlockedIncrement(&g_resumeRetries);
         return;
     }
-    using SetSoundModeFn = void(__thiscall*)(void*, uint32_t, uint32_t);
-    reinterpret_cast<SetSoundModeFn>(gameaddr::SoundSetMode)(
-        reinterpret_cast<void*>(soundObj), actfix::kSoundModeActivate, 0);
-    logSoundResume(appActive, appPaused);
+    InterlockedExchange(&g_resumeSoundPending, 0);
+    InterlockedExchange(&g_resumeRetries, 0);
+    if (action == actfix::ResumeAction::Resume) {
+        using SetSoundModeFn = void(__thiscall*)(void*, uint32_t, uint32_t);
+        reinterpret_cast<SetSoundModeFn>(gameaddr::SoundSetMode)(
+            reinterpret_cast<void*>(soundObj), actfix::kSoundModeActivate, 0);
+        logSoundResume(appActive, appPaused);
+    }
 }
 
 }
@@ -107,15 +124,15 @@ extern "C" void __cdecl dropSyntheticDeactivate(MsgArgs* args) {
     if (!actfix::shouldDropSyntheticPost(args->msg, args->wParam, static_cast<intptr_t>(args->lParam), fg, GetCurrentProcessId())) {
         return;
     }
-    // Keep args->hwnd so PostMessageA(mainWnd, WM_NULL, 0, 0) wakes MainWndProc on the main thread for sound recovery.
-    InterlockedExchange(&g_resumeSoundPending, 1);
+    // Keep args->hwnd (DAT_00a1b484 = Render Window) so PostMessageA(hwnd, WM_NULL, 0, 0) wakes MainWndProc on the main thread.
+    armSoundResume();
     args->msg = WM_NULL;
     logDrop("post", args, fg);
 }
 
 // Main WndProc entry: WM_ACTIVATEAPP(wParam==0) from the movie thread while our process owns the foreground.
 extern "C" void __cdecl dropForeignDeactivate(WndProcFrame* frame) {
-    if (g_resumeSoundPending != 0) {
+    if (InterlockedCompareExchange(&g_resumeSoundPending, 0, 0) != 0) {
         maybeResumeStuckSound();
     }
     if (frame == nullptr) {
@@ -129,7 +146,7 @@ extern "C" void __cdecl dropForeignDeactivate(WndProcFrame* frame) {
     if (fg == 0 || fg != GetCurrentProcessId() || !actfix::shouldDropDeactivate(args->msg, args->wParam, fg, GetCurrentProcessId(), moviePlaying())) {
         return;
     }
-    InterlockedExchange(&g_resumeSoundPending, 1);
+    armSoundResume();
     args->msg = WM_NULL;   // WndProc falls through to DefWindowProc: no latch, no minimize, no AppDeactivated
     logDrop("wndproc", args, fg);
 }
@@ -144,7 +161,7 @@ extern "C" void __cdecl dropMovieDeactivate(WndProcFrame* frame) {
         return;
     }
     if (args->wParam != 0) {
-        InterlockedExchange(&g_resumeSoundPending, 1);
+        armSoundResume();
         return;
     }
     DWORD fg = foregroundPid();

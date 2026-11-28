@@ -1,7 +1,7 @@
 [patch]
 id = "k2-activation-fix"
 name = "K2 Activation Fix"
-version = "1.2.0"
+version = "1.2.1"
 author = "ethansm"
 description = "Fixes the post-movie load-screen hang and stuck silent audio after movies: ignores false app-deactivate messages on the main and movie windows while the game owns the foreground, and resumes stuck audio pause state"
 
