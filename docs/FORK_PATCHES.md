@@ -20,7 +20,7 @@ Each patch folder has a README with a STATUS banner (track, version, requirement
 
 | Patch | What it does | Track | Version | Requires | Builds |
 |---|---|---|---|---|---|
-| [Action Hotbar](../Patches/ActionHotbar/README.md) | Ten on-screen slots on keys 1-0 for Force powers, feats, items and stances/forms, with an in-game editor and a hotbar per save. | Shippable | 0.2.1-dev | [K2SaveEvents](../Patches/K2SaveEvents/), [K2HudHost](../Patches/K2HudHost/), [K2GuiInput](../Patches/K2GuiInput/) | Steam |
+| [Action Hotbar](../Patches/ActionHotbar/README.md) | Ten on-screen slots on keys 1-0 for Force powers, feats, items and stances/forms, with an in-game editor and a hotbar per save. | Shippable | 0.2.3-dev | [K2SaveEvents](../Patches/K2SaveEvents/), [K2HudHost](../Patches/K2HudHost/), [K2GuiInput](../Patches/K2GuiInput/) | Steam |
 | [Buff Duration HUD](../Patches/BuffDurationHud/README.md) | Draws party buff/debuff icon columns with draining duration wipes on HUD portrait cards and menu companion portraits (hooks PortraitIconRowDraw). | Shippable | 0.2.7 | [K2PortraitSlots](../Patches/K2PortraitSlots/) | Steam, GOG |
 | [Character Active Effects Panel](../Patches/CharacterEffectsPanel/README.md) | Adds an Effects/Stats panel to the right third of the character page. | Shippable | 0.6.0-dev | [K2GuiInput](../Patches/K2GuiInput/) | Steam |
 | [Combat Action Hotbar](../Patches/CombatHotbar/README.md) | Replaces the vanilla target-menu action groups with clickable icon buttons in vanilla-style pills, adds Ctrl+Shift+F9..F12 invoke keys, and per-group pin/hide/sort set in `combat_hotbar.ini`. | Shippable | 0.12.1-dev | [K2HudHost](../Patches/K2HudHost/) | Steam |

@@ -1,6 +1,6 @@
 # Action Hotbar
 
-> **STATUS** Track: SHIPPABLE. Version 0.2.1-dev (matches manifest.toml).
+> **STATUS** Track: SHIPPABLE. Version 0.2.3-dev (matches manifest.toml).
 > **What it does / explores:** Ten on-screen slots on keys 1-0 for Force powers, feats, items and stances/forms, with an in-game editor and a hotbar per save.
 > **Requires:** save-events, hud-host and gui-input providers (manifest.toml:8); KOTOR II Steam (Aspyr) LAA build, sha256 `6A522E71...`; Kotor Patch Manager.
 > **Known limits:** Steam/Aspyr only. Engine glue in ActionHotbar.cpp has no host test. The 0.1.7-0.1.11 and auto-cast 0.2.0 in-game checks are not all confirmed.
@@ -10,7 +10,7 @@
 ## Target
 
 KOTOR II Steam (Aspyr) build, sha256 `6A522E71...`, with Kotor Patch Manager. Steam only.
-Patch id `action-hotbar`, version 0.2.1-dev. It was called Force Power Hotbar before 1.2.0 (old numbering, see CHANGELOG.md).
+Patch id `action-hotbar`, version 0.2.3-dev. It was called Force Power Hotbar before 1.2.0 (old numbering, see CHANGELOG.md).
 
 ## What it does
 
@@ -118,7 +118,7 @@ The old file is left untouched. If both exist, nothing is copied. The log line i
 
 ## Auto-cast (0.2.0-dev)
 
-Right-click a **spell** slot to turn auto-cast on. The square frame turns into a gold ring that animates while the slot is on. A flagged slot casts its spell on its own only when:
+Right-click a **spell** slot to turn auto-cast on. The slot frame gets a gold comet that circles its rim while the slot is on. A flagged slot casts its spell on its own only when:
 
 1. the HUD is the active panel (not a menu or dialogue),
 2. the character is out of combat, and
@@ -126,7 +126,7 @@ Right-click a **spell** slot to turn auto-cast on. The square frame turns into a
 
 Requests are at least 3 s apart. A failed read of the combat bit or the effect list counts as "do not fire".
 
-Saved per slot as the `@auto` suffix, e.g. `Bottom1=spell:8@auto`. Only spells take it: items, feats and other powers are refused with a warning. Turn the whole feature off with `[General] AutoCast=0`. Flagged slots also fire for party members you are not controlling (0.2.1-dev probe, `[General] AutoCastParty=0` limits it to the controlled character).
+Saved per slot as the `@auto` suffix, e.g. `Bottom1=spell:8@auto`. Only spells take it: items, feats and other powers are refused with a warning. Turn the whole feature off with `[General] AutoCast=0`. Flagged slots also fire for party members you are not controlling (0.2.1-dev probe, `[General] AutoCastParty=0` limits it to the controlled character). A companion's cast that waits behind its follow-the-leader action is moved to the front of its queue (0.2.3-dev).
 
 Status: built and unit-tested; not yet played in game.
 

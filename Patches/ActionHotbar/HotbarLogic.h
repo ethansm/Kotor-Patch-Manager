@@ -749,6 +749,27 @@ inline bool autoQueueBusy(bool paused, bool ringBusy, const int* eTypes, int ne,
     return false;
 }
 
+// AC2b: a party member's auto-cast (0x3F + a pending round node) stuck behind FollowLeader. 0x3D re-adds itself at the head, so a 0x3F behind it
+// never runs (11-29 log: [3d,3f] for 3.5 s, "no effect"). Returns the index (1..3) of the first 0x3F when a round node is pending and only 0x3D
+// sit before it, else 0 (a MoveToPoint / 0x40 ahead means the follow driver is mid-move: wait). Same rule as queue-hud castStarvedAt / ActQueue starved().
+constexpr int AutoKickMaxAt = 3;
+inline int autoStarvedAt(const int* types, int ne, bool roundPending) {
+    if (!roundPending || !types) return 0;
+    int k = -1;
+    for (int i = 0; i < ne; ++i) if (types[i] == 0x3F) { k = i; break; }
+    if (k < 1 || k > AutoKickMaxAt) return 0;
+    for (int i = 0; i < k; ++i) if (types[i] != 0x3D) return 0;
+    return k;
+}
+// AC2b: the member's cast is still on its way (queued behind a move or follow, or running): a 0x3F/0x0F with a pending round node, or a node in
+// flight (aa8). A bare 0x3F with no round node is a harmless leftover, not a pending cast.
+inline bool autoCastInFlight(const int* types, int ne, bool roundPending, int aa8) {
+    if (aa8 != 0) return true;
+    if (!roundPending || !types) return false;
+    for (int i = 0; i < ne; ++i) if (types[i] == 0x3F || types[i] == 0x0F) return true;
+    return false;
+}
+
 inline bool isAutoRingResref(const std::string& s) {
     return s.size() == 9 && s.compare(0, 8, "fph_auto") == 0 && s[8] >= '0' && s[8] <= '7';
 }
