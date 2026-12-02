@@ -1,4 +1,4 @@
-// k2-robustness-fixes 1.3.0 (Steam Aspyr build 6A522E71...). Engine robustness fixes from the
+// k2-robustness-fixes 0.1.4 (Steam Aspyr build 6A522E71...). Engine robustness fixes from the
 // doc 10 Phase 6E research (batches W4-W8, Opus-verified; section "Robustness set").
 //
 // DLL-only. Each fix is an independent group: DllMain verifies every byte of the group's sites, then writes the group;
@@ -70,14 +70,28 @@
 //   movspin  F1: PlayMovies 0x798820 spins with no yield; cave at the pump branch 0x798A47 does one Sleep(1) via the IAT slot
 //            0x9860D4 per message pump (once per 501 spins) and counts f1_sleeps. DEFAULT OFF (movspin=1 enables): may shift
 //            the load-hang (H1) race, test in a dedicated soak.
+//   0.1.4:
+//   sndlk    SNDLK: Miles 16-stream / FILE* FD leaks (Onderon 506OND investigation, 4 byte-verified sites):
+//              sndlk_stinger 0x890134  CSWCAmbientSound::~CSWCAmbientSound frees +0xE0 and +0xE4 but leaks +0x104
+//                                      (battle stinger allocated in PlayStinger 0x891AA0); cave destroys +0x104 via
+//                                      0x70B080 + 0x9196FD and zeroes it (counts sndlk_stinger).
+//              sndlk_eof     0x705FF1  CExoSoundInternal::Update unlinks finished non-looping streams without closing
+//                                      them; cave checks *src != 0 && src[0x51] == 0 && _AIL_stream_status(*src) == 2
+//                                      (SMP_DONE, preserving SMP_STOPPED=8 paused bark bubbles) and calls Stop(1)
+//                                      0x70DD10 (counts sndlk_eof).
+//              sndlk_fd_a    0x70DDAB  CExoStreamingSoundSourceInternal::Stop(1) and
+//              sndlk_fd_b    0x70C6BB  CExoStreamingSoundSourceInternal::StartStream close the Miles stream via
+//                                      _AIL_close_stream@4 without closing param_1[0x4F] (+0x13C FILE*); caves close
+//                                      +0x13C via engine CRT _fclose (0x91C5B3, never the DLL's CRT) and zero it
+//                                      (counts sndlk_fd).
 //
 // Config: $G/robustnessfixes.txt, one `key=value` per line (enabled=0 disables all; missing keys default to 1, except
 // movspin = 0; key=0 disables a group; fs and dclk also take 2 = count + free).
-// Log (1.3.0): shared KpLog.h, channel main (core file k2-robustness-fixes_log.txt; old core: fallback robustnessfixes_log.txt at INFO).
+// Log (0.1.4): shared KpLog.h, channel main (core file k2-robustness-fixes_log.txt; old core: fallback robustnessfixes_log.txt at INFO).
 //      One `loaded` line per launch with the per-group state; a helper thread polls
-// every 5 s and appends three COUNTERS lines (all 21 values) when any changed, a one-shot `FIRED <group> ...` line the
-// first time each fix's counter moves (sndri, vmid, guiid, netovf, abbound, kt, fs, ssb, ssc, td, vmlk, movspin, dclk), and reports a non-zero byte in
-// the KT dummy entry). 1.2.0: 12 groups, 18 counter values, FIRED lines for fs/ssb/ssc/td/vmlk/movspin too. 1.3.0: + dclk (13 groups, 21 counter values).
+// every 5 s and appends three COUNTERS lines (all 24 values) when any changed, a one-shot `FIRED <group> ...` line the
+// first time each fix's counter moves (sndri, vmid, guiid, netovf, abbound, kt, fs, ssb, ssc, td, vmlk, movspin, dclk, sndlk), and reports a non-zero byte in
+// the KT dummy entry). 1.2.0: 12 groups, 18 counter values. 1.3.0: + dclk (13 groups, 21 values). 0.1.4: + sndlk (14 groups, 24 values).
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -93,9 +107,9 @@ namespace {
 
 struct Site { uintptr_t at; uint8_t n; uint8_t orig[40]; };
 
-enum { G_KT, G_VMID, G_SNDRI, G_NETOVF, G_GUIID, G_ABBOUND, G_FS, G_SSB, G_SSC, G_TD, G_VMLK, G_MOVSPIN, G_DCLK, G_COUNT };
-const char* const GroupKey[G_COUNT] = { "kt", "vmid", "sndri", "netovf", "guiid", "abbound", "fs", "ssb", "ssc", "td", "vmlk", "movspin", "dclk" };
-constexpr int NCOUNTERS = 21;
+enum { G_KT, G_VMID, G_SNDRI, G_NETOVF, G_GUIID, G_ABBOUND, G_FS, G_SSB, G_SSC, G_TD, G_VMLK, G_MOVSPIN, G_DCLK, G_SNDLK, G_COUNT };
+const char* const GroupKey[G_COUNT] = { "kt", "vmid", "sndri", "netovf", "guiid", "abbound", "fs", "ssb", "ssc", "td", "vmlk", "movspin", "dclk", "sndlk" };
+constexpr int NCOUNTERS = 24;
 
 // Sites per group (original bytes from the dump, checked against the Steam Aspyr exe).
 const Site KtA   = { 0x00726527, 10, { 0x89, 0x50, 0x0C, 0xC7, 0x45, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF } };
@@ -122,6 +136,11 @@ const Site DclkA = { 0x0067046D, 8, { 0xE8, 0x8B, 0x92, 0x2A, 0x00, 0x83, 0xC4, 
 const Site DclkB = { 0x0067048E, 8, { 0xE8, 0x6A, 0x92, 0x2A, 0x00, 0x83, 0xC4, 0x04 } };
 const Site DclkC = { 0x0066DACC, 8, { 0xE8, 0x2C, 0xBC, 0x2A, 0x00, 0x83, 0xC4, 0x04 } };
 const Site MovA  = { 0x00798A47, 9,  { 0x8B, 0x45, 0x84, 0x8B, 0x88, 0x54, 0x02, 0x00, 0x00 } };
+// 0.1.4 sndlk: Miles 16-stream / FILE* FD leaks (CSWCAmbientSound::~CSWCAmbientSound +0x104 stinger, CExoSoundInternal::Update EOF stream hold, Stop(1) & StartStream FILE* leak)
+const Site SndlkStinger = { 0x00890134, 7,  { 0xC6, 0x45, 0xFC, 0x04, 0x8B, 0x4D, 0xE0 } };
+const Site SndlkEof     = { 0x00705FF1, 7,  { 0xE8, 0x5A, 0x2B, 0x00, 0x00, 0xEB, 0x19 } };
+const Site SndlkFdA     = { 0x0070DDAB, 9,  { 0x8B, 0x55, 0xF0, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00 } };
+const Site SndlkFdB     = { 0x0070C6BB, 12, { 0x8B, 0x95, 0x00, 0xFC, 0xFF, 0xFF, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00 } };
 
 constexpr uintptr_t KtAResume = 0x00726531, KtBResume = 0x00726CDD;
 constexpr uintptr_t NetStrDtor = 0x00733780, NetEpilogue = 0x0070446D;
@@ -133,12 +152,22 @@ constexpr uintptr_t SsbSkip = 0x00428B88, SsbPresent = 0x00428B33, SscResume = 0
 constexpr uintptr_t VmlkSuccess = 0x00669A32, VmlkDone = 0x00669A3E, VmlkDeleteSituation = 0x007037C0;   // 1.2.1: was 0x6FDBB0 (needs ECX = owner; see header)
 constexpr uintptr_t OperatorDelete = 0x009196FD;   // dclk: the engine's operator delete (cdecl), the original CALL target
 constexpr uintptr_t MovResume = 0x00798A50, SleepIat = 0x009860D4;
+constexpr uintptr_t SndlkStingerResume = 0x0089013B;
+constexpr uintptr_t SndlkStreamDtor    = 0x0070B080;   // CExoStreamingSoundSource::~CExoStreamingSoundSource (thiscall ECX=ptr, RET 0)
+constexpr uintptr_t SndlkUnlinkActive  = 0x00708B50;   // CExoSoundInternal::RemoveFromActiveStreamList (thiscall, RET 4)
+constexpr uintptr_t SndlkEofResume     = 0x00706011;
+constexpr uintptr_t SndlkStreamStop    = 0x0070DD10;   // CExoStreamingSoundSourceInternal::Stop(int bCloseStream) (thiscall, RET 4)
+constexpr uintptr_t AilStreamStatusIat = 0x00986548;   // _AIL_stream_status@4 (stdcall RET 4; 2 = SMP_DONE, 4 = SMP_PLAYING, 8 = SMP_STOPPED)
+constexpr uintptr_t SndlkFdAResume     = 0x0070DDB4;
+constexpr uintptr_t SndlkFdBResume     = 0x0070C6C7;
+constexpr uintptr_t EngineFclose       = 0x0091C5B3;   // engine static CRT _fclose(FILE*) (cdecl) — NEVER call DLL's own fclose!
 
 alignas(16) uint8_t g_ktDummy[0x24];   // stand-in key entry for orphaned CRes (+0x10 is written 0 by ReleaseResObject)
 volatile LONG g_ktDestroy = 0, g_ktUpdate = 0, g_abClamp = 0;
 volatile LONG g_sndri = 0, g_vmReject = 0, g_vmNeg = 0, g_vmLastId = 0, g_guiReject = 0, g_guiLastId = 0, g_netDrop = 0, g_netLastLen = 0;
 volatile LONG g_fsStale = 0, g_fsStaleBytes = 0, g_ssbCamnull = 0, g_sscDims = 0, g_tdLong = 0, g_vmlkFree = 0, g_f1Sleeps = 0;
 volatile LONG g_dclkA = 0, g_dclkB = 0, g_dclkC = 0;   // dclk: drops at 0x67046D / 0x67048E / 0x66DACC
+volatile LONG g_sndlkStinger = 0, g_sndlkEof = 0, g_sndlkFd = 0;
 int g_dclkMode = 1;   // dclk level chosen in DllMain: 1 = count only, 2 = count + free (selects which cave applyDclk emits)
 volatile uint8_t g_fsFree = 0;   // read by the FS cave: 0 = count only (fs=1), 1 = also free the stale buffer (fs=2)
 
@@ -512,6 +541,87 @@ void applyMovspin() {
     if (write(g, MovA.at, r, 9)) g_state[g] = 1;
 }
 
+void applySndlk() {
+    const int g = G_SNDLK;
+    if (!verifySite(g, SndlkStinger) || !verifySite(g, SndlkEof) || !verifySite(g, SndlkFdA) || !verifySite(g, SndlkFdB)) return;
+    uint8_t* cv1 = caveAlloc(64);
+    uint8_t* cv2 = caveAlloc(64);
+    uint8_t* cv3 = caveAlloc(64);
+    uint8_t* cv4 = caveAlloc(64);
+    if (!cv1 || !cv2 || !cv3 || !cv4) { g_state[g] = -4; return; }
+
+    Emit c1{ cv1, 0 };
+    c1.b({ 0x8B, 0x45, 0xE0 });                               // mov eax,[ebp-0x20]         this
+    c1.b({ 0x8B, 0x88, 0x04, 0x01, 0x00, 0x00 });             // mov ecx,[eax+0x104]        stinger CExoStreamingSoundSource*
+    c1.b({ 0x85, 0xC9 });                                     // test ecx,ecx
+    size_t jNoSting = c1.j8(0x74);                            // jz done
+    c1.b({ 0x51 });                                           // push ecx                   save ptr as cdecl arg for operator delete
+    c1.rel(0xE8, SndlkStreamDtor);                            // call 0x0070B080            ~CExoStreamingSoundSource (thiscall RET 0; preserves [esp])
+    c1.rel(0xE8, OperatorDelete);                             // call 0x009196FD            operator delete(ptr) (cdecl)
+    c1.b({ 0x83, 0xC4, 0x04 });                               // add esp,4
+    c1.b({ 0x8B, 0x45, 0xE0 });                               // mov eax,[ebp-0x20]
+    c1.b({ 0xC7, 0x80, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });  // mov dword [eax+0x104],0
+    c1.lockInc(&g_sndlkStinger);                              // lock inc [g_sndlkStinger]
+    uintptr_t stDone = c1.here();
+    c1.b({ 0xC6, 0x45, 0xFC, 0x04 });                         // mov byte [ebp-4],4         (replay 1)
+    c1.b({ 0x8B, 0x4D, 0xE0 });                               // mov ecx,[ebp-0x20]         (replay 2)
+    c1.rel(0xE9, SndlkStingerResume);                         // jmp 0x0089013B
+    c1.fix8(jNoSting, stDone);
+
+    Emit c2{ cv2, 0 };
+    c2.rel(0xE8, SndlkUnlinkActive);                          // call 0x00708B50            replay unlink (thiscall RET 4)
+    c2.b({ 0x8B, 0x4D, 0xB0 });                               // mov ecx,[ebp-0x50]         src
+    c2.b({ 0x85, 0xC9 });                                     // test ecx,ecx
+    size_t jNull = c2.j8(0x74);                               // jz exit
+    c2.b({ 0x8B, 0x01 });                                     // mov eax,[ecx]              *src (Miles HSTREAM)
+    c2.b({ 0x85, 0xC0 });                                     // test eax,eax
+    size_t jClosed = c2.j8(0x74);                             // jz exit
+    c2.b({ 0x83, 0xB9, 0x44, 0x01, 0x00, 0x00, 0x00 });       // cmp dword [ecx+0x144],0    src[0x51] == 0 (not individually paused)
+    size_t jPaused = c2.j8(0x75);                             // jnz exit
+    c2.b({ 0x50 });                                           // push eax
+    c2.b({ 0xFF, 0x15 }); c2.d(AilStreamStatusIat);           // call dword [0x00986548]    _AIL_stream_status@4 (stdcall RET 4)
+    c2.b({ 0x83, 0xF8, 0x02 });                               // cmp eax,2                  SMP_DONE (2) == natural EOF?
+    size_t jNotDone = c2.j8(0x75);                            // jne exit                   preserves SMP_STOPPED (8) bark bubbles
+    c2.b({ 0x8B, 0x4D, 0xB0 });                               // mov ecx,[ebp-0x50]         src
+    c2.b({ 0x6A, 0x01 });                                     // push 1                     bCloseStream = 1
+    c2.rel(0xE8, SndlkStreamStop);                            // call 0x0070DD10            Stop(1): closes HSTREAM + triggers SndlkFdA for FILE*
+    c2.lockInc(&g_sndlkEof);                                  // lock inc [g_sndlkEof]
+    uintptr_t eofExit = c2.here();
+    c2.rel(0xE9, SndlkEofResume);                             // jmp 0x00706011             replays EB 19
+    c2.fix8(jNull, eofExit); c2.fix8(jClosed, eofExit); c2.fix8(jPaused, eofExit); c2.fix8(jNotDone, eofExit);
+
+    auto buildFdCave = [](uint8_t* cv, bool isStartStream, uintptr_t resumeAt) -> int {
+        Emit e{ cv, 0 };
+        if (isStartStream) e.b({ 0x8B, 0x95, 0x00, 0xFC, 0xFF, 0xFF });   // mov edx,[ebp-0x400] (replay 1)
+        else               e.b({ 0x8B, 0x55, 0xF0 });                     // mov edx,[ebp-0x10]  (replay 1)
+        e.b({ 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00 });                      // mov dword [edx],0   (replay 2: *this = 0)
+        e.b({ 0x8B, 0x82, 0x3C, 0x01, 0x00, 0x00 });                      // mov eax,[edx+0x13C] this[0x4F] = FILE*
+        e.b({ 0x85, 0xC0 });                                              // test eax,eax
+        size_t jNoFd = e.j8(0x74);                                        // jz done
+        e.b({ 0xC7, 0x82, 0x3C, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });   // mov dword [edx+0x13C],0
+        e.b({ 0x50 });                                                    // push eax
+        e.rel(0xE8, EngineFclose);                                        // call 0x0091C5B3     engine CRT _fclose(FILE*) (cdecl)
+        e.b({ 0x83, 0xC4, 0x04 });                                        // add esp,4
+        e.lockInc(&g_sndlkFd);                                            // lock inc [g_sndlkFd]
+        uintptr_t done = e.here();
+        e.rel(0xE9, resumeAt);
+        e.fix8(jNoFd, done);
+        return e.bad8;
+    };
+    int bad3 = buildFdCave(cv3, false, SndlkFdAResume);
+    int bad4 = buildFdCave(cv4, true,  SndlkFdBResume);
+    if (c1.bad8 || c2.bad8 || bad3 || bad4) { g_state[g] = -4; return; }
+
+    uint8_t r1[7], r2[7], r3[9], r4[12];
+    codepatch::jmpRel(SndlkStinger.at, reinterpret_cast<uintptr_t>(cv1), r1, 7);
+    codepatch::jmpRel(SndlkEof.at,     reinterpret_cast<uintptr_t>(cv2), r2, 7);
+    codepatch::jmpRel(SndlkFdA.at,     reinterpret_cast<uintptr_t>(cv3), r3, 9);
+    codepatch::jmpRel(SndlkFdB.at,     reinterpret_cast<uintptr_t>(cv4), r4, 12);
+    if (write(g, SndlkStinger.at, r1, 7) && write(g, SndlkEof.at, r2, 7) && write(g, SndlkFdA.at, r3, 9) && write(g, SndlkFdB.at, r4, 12)) {
+        g_state[g] = 1;
+    }
+}
+
 const char* stateName(int s) {
     switch (s) { case 1: return "ON"; case 0: return "off"; case -1: return "REFUSED(bytes)"; case -2: return "REFUSED(protect)";
                  case -3: return "REFUSED(unmapped)"; default: return "REFUSED(cave)"; }
@@ -520,20 +630,22 @@ const char* stateName(int s) {
 DWORD WINAPI helperThread(LPVOID) {
     LONG last[NCOUNTERS]; for (LONG& v : last) v = -1;
     bool dummyReported = false, firedSndri = false, firedVm = false, firedGui = false, firedNet = false, firedAb = false, firedKt = false;
-    bool firedFs = false, firedSsb = false, firedSsc = false, firedTd = false, firedVmlk = false, firedMov = false, firedDclk = false;
+    bool firedFs = false, firedSsb = false, firedSsc = false, firedTd = false, firedVmlk = false, firedMov = false, firedDclk = false, firedSndlk = false;
     for (;;) {
         Sleep(5000);
         emitLoadLine();
         LONG now[NCOUNTERS] = { g_ktDestroy, g_ktUpdate, g_abClamp, g_sndri, g_vmReject, g_vmNeg, g_vmLastId, g_guiReject, g_guiLastId, g_netDrop, g_netLastLen,
-                                g_fsStale, g_fsStaleBytes, g_ssbCamnull, g_sscDims, g_tdLong, g_vmlkFree, g_f1Sleeps, g_dclkA, g_dclkB, g_dclkC };
+                                g_fsStale, g_fsStaleBytes, g_ssbCamnull, g_sscDims, g_tdLong, g_vmlkFree, g_f1Sleeps, g_dclkA, g_dclkB, g_dclkC,
+                                g_sndlkStinger, g_sndlkEof, g_sndlkFd };
         if (memcmp(now, last, sizeof now)) {
-            // Three lines (the KPM core truncates a line's text at 232 bytes); worst case 223 / 202 / 43 bytes with 10-digit values.
+            // Three lines (the KPM core truncates a line's text at 232 bytes); worst case 223 / 202 / 134 bytes with 10-digit values.
             logf("COUNTERS kt_destroy_orphan=%ld kt_update_orphan=%ld ab_shrink_clamp=%ld sndri_restart=%ld vm_reject=%ld vm_neg=%ld vm_last_id=%ld "
                  "gui_reject=%ld gui_last_id=%ld",
                  now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8]);
             logf("COUNTERS net_drop=%ld net_last_len=%ld fs_stale=%ld fs_stale_bytes=%ld ssb_camnull=%ld ssc_dims=%ld td_long=%ld vmlk_free=%ld f1_sleeps=%ld",
                  now[9], now[10], now[11], now[12], now[13], now[14], now[15], now[16], now[17]);
-            logf("COUNTERS dclk_a=%ld dclk_b=%ld dclk_c=%ld", now[18], now[19], now[20]);
+            logf("COUNTERS dclk_a=%ld dclk_b=%ld dclk_c=%ld sndlk_stinger=%ld sndlk_eof=%ld sndlk_fd=%ld",
+                 now[18], now[19], now[20], now[21], now[22], now[23]);
             memcpy(last, now, sizeof now);
         }
         if (!firedSndri && now[3]) { firedSndri = true; logf("FIRED sndri restart=%ld", now[3]); }
@@ -549,6 +661,7 @@ DWORD WINAPI helperThread(LPVOID) {
         if (!firedVmlk && now[16]) { firedVmlk = true; logf("FIRED vmlk free=%ld", now[16]); }
         if (!firedMov && now[17]) { firedMov = true; logf("FIRED movspin sleeps=%ld", now[17]); }
         if (!firedDclk && (now[18] || now[19] || now[20])) { firedDclk = true; logf("FIRED dclk a=%ld b=%ld c=%ld", now[18], now[19], now[20]); }
+        if (!firedSndlk && (now[21] || now[22] || now[23])) { firedSndlk = true; logf("FIRED sndlk stinger=%ld eof=%ld fd=%ld", now[21], now[22], now[23]); }
         if (!dummyReported) {
             for (int i = 0; i < 0x24; ++i) if (g_ktDummy[i]) {
                 KP_LOGV(chMain, KPLOG_WARN, "KT dummy entry byte +0x%02x = %02x (unexpected writer; left as is)", i, g_ktDummy[i]);
@@ -562,12 +675,13 @@ DWORD WINAPI helperThread(LPVOID) {
 
 // Harness-only exports (never called by the game).
 extern "C" int __cdecl RobFixTestState(int g) { return g >= 0 && g < G_COUNT ? g_state[g] : -99; }
-// out21 order: kt_destroy_orphan kt_update_orphan ab_shrink_clamp sndri_restart vm_reject vm_neg vm_last_id gui_reject gui_last_id net_drop net_last_len
-//              fs_stale fs_stale_bytes ssb_camnull ssc_dims td_long vmlk_free f1_sleeps dclk_a dclk_b dclk_c
-extern "C" void __cdecl RobFixTestCounters(long* out21) {
+// out24 order: kt_destroy_orphan kt_update_orphan ab_shrink_clamp sndri_restart vm_reject vm_neg vm_last_id gui_reject gui_last_id net_drop net_last_len
+//              fs_stale fs_stale_bytes ssb_camnull ssc_dims td_long vmlk_free f1_sleeps dclk_a dclk_b dclk_c sndlk_stinger sndlk_eof sndlk_fd
+extern "C" void __cdecl RobFixTestCounters(long* out24) {
     const long v[NCOUNTERS] = { g_ktDestroy, g_ktUpdate, g_abClamp, g_sndri, g_vmReject, g_vmNeg, g_vmLastId, g_guiReject, g_guiLastId, g_netDrop, g_netLastLen,
-                                g_fsStale, g_fsStaleBytes, g_ssbCamnull, g_sscDims, g_tdLong, g_vmlkFree, g_f1Sleeps, g_dclkA, g_dclkB, g_dclkC };
-    for (int i = 0; i < NCOUNTERS; ++i) out21[i] = v[i];
+                                g_fsStale, g_fsStaleBytes, g_ssbCamnull, g_sscDims, g_tdLong, g_vmlkFree, g_f1Sleeps, g_dclkA, g_dclkB, g_dclkC,
+                                g_sndlkStinger, g_sndlkEof, g_sndlkFd };
+    for (int i = 0; i < NCOUNTERS; ++i) out24[i] = v[i];
 }
 extern "C" void* __cdecl RobFixTestDummy() { return g_ktDummy; }
 
@@ -581,7 +695,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     g_dclkMode = lvl[G_DCLK] == 2 ? 2 : 1;
     g_cave = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     void (*const apply[G_COUNT])() = { applyKt, applyVmid, applySndri, applyNetovf, applyGuiid, applyAbBound,
-                                       applyFs, applySsb, applySsc, applyTd, applyVmlk, applyMovspin, applyDclk };
+                                       applyFs, applySsb, applySsc, applyTd, applyVmlk, applyMovspin, applyDclk, applySndlk };
     for (int g = 0; g < G_COUNT; ++g) if (lvl[g]) apply[g]();
     char buf[500]; int k = 0; int patched = 0;
     for (int g = 0; g < G_COUNT; ++g) {
@@ -590,7 +704,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         if (g_state[g] == 1) ++patched;
     }
     bool refused = false; for (int g = 0; g < G_COUNT; ++g) if (g_state[g] < 0) refused = true;
-    setLoad(refused ? KPLOG_WARN : KPLOG_INFO, "k2-robustness-fixes 0.1.3 loaded: %d/%d groups patched:%s cave=%p pid=%lu", patched, G_COUNT, buf, (void*)g_cave, GetCurrentProcessId());
+    setLoad(refused ? KPLOG_WARN : KPLOG_INFO, "k2-robustness-fixes 0.1.4 loaded: %d/%d groups patched:%s cave=%p pid=%lu", patched, G_COUNT, buf, (void*)g_cave, GetCurrentProcessId());
     for (int g = 0; g < G_COUNT; ++g) if (g_state[g] == -1) {
         char hex[100]; int h = 0; for (int i = 0; i < g_seenN[g] && i < 24; ++i) h += snprintf(hex + h, sizeof(hex) - h, "%02x ", g_seen[g][i]);
         snprintf(g_refLine[g], sizeof g_refLine[g], "  %s REFUSED: bytes at 0x%08x are %s(group untouched)", GroupKey[g], (unsigned)g_badAt[g], hex);

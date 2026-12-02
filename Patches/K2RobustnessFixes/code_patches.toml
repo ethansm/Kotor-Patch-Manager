@@ -10,6 +10,7 @@
 # Sites are written per group; verifySite() memcmp's every site of a group before any of it is written.
 # 1.2.0 adds fs, ssb, ssc, td (3 sites), vmlk, movspin (default OFF: movspin=1 enables; fs: 1 = count only, 2 = count + free).
 # 1.3.0 adds dclk (3 sites; only the 5-byte CALL 0x9196FD is listed, the following ADD ESP,4 is verified too but not written; dclk=1 default count only, 2 = count + free).
+# 0.1.4 adds sndlk (4 sites: CSWCAmbientSound::~CSWCAmbientSound +0x104 stinger leak, CExoSoundInternal::Update EOF hold, Stop(1) & StartStream FILE* leak).
 
 [[code_patches]]
 name = "kt_a"
@@ -190,3 +191,39 @@ kind = "code"
 verifies_original = true
 enabled_by = "robustnessfixes.txt dclk=0 disables; 2 = count + free (default 1 = count only)"
 source = "RobustnessFixes.cpp:123,478,495"
+
+[[code_patches]]
+name = "sndlk_stinger"
+address = 0x00890134
+original_bytes = [0xC6, 0x45, 0xFC, 0x04, 0x8B, 0x4D, 0xE0]
+kind = "code"
+verifies_original = true
+enabled_by = "robustnessfixes.txt sndlk=0 (or enabled=0) disables the group (default on)"
+source = "RobustnessFixes.cpp:140,546,620"
+
+[[code_patches]]
+name = "sndlk_eof"
+address = 0x00705FF1
+original_bytes = [0xE8, 0x5A, 0x2B, 0x00, 0x00, 0xEB, 0x19]
+kind = "code"
+verifies_original = true
+enabled_by = "robustnessfixes.txt sndlk=0 (or enabled=0) disables the group (default on)"
+source = "RobustnessFixes.cpp:141,546,620"
+
+[[code_patches]]
+name = "sndlk_fd_a"
+address = 0x0070DDAB
+original_bytes = [0x8B, 0x55, 0xF0, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00]
+kind = "code"
+verifies_original = true
+enabled_by = "robustnessfixes.txt sndlk=0 (or enabled=0) disables the group (default on)"
+source = "RobustnessFixes.cpp:142,546,620"
+
+[[code_patches]]
+name = "sndlk_fd_b"
+address = 0x0070C6BB
+original_bytes = [0x8B, 0x95, 0x00, 0xFC, 0xFF, 0xFF, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00]
+kind = "code"
+verifies_original = true
+enabled_by = "robustnessfixes.txt sndlk=0 (or enabled=0) disables the group (default on)"
+source = "RobustnessFixes.cpp:143,546,620"

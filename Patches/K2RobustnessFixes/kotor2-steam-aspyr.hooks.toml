@@ -16,5 +16,9 @@ target_versions = ["6A522E71631DCEE93467BD2010F3B23D9145326E1E2E89305F13AB104DBB
 #           (cave: cmp [ebp-0x50],0 / jl 0x40F9E4 uncounted; cmp [ebp-0x50],0x1000 / jl 0x40F978; else lock inc
 #           g_guiReject, g_guiLastId = ecx, jmp 0x40F9E4)
 #   abbound 0x0058C61A 8B 55 EC 3B 51 04 7D 1C -> E9 cave (+3 NOP)
-# Counters (kt, ab and the four above) are polled every 5 s by a helper thread into the COUNTERS / FIRED log lines.
+#   sndlk   0x00890134 C6 45 FC 04 8B 4D E0 -> E9 cave + 2 NOP (~CSWCAmbientSound: free +0x104 stinger via 0x70B080 + 0x9196FD)
+#           0x00705FF1 E8 5A 2B 00 00 EB 19 -> E9 cave + 2 NOP (Update: close SMP_DONE && +0x144==0 streams via 0x70DD10(1))
+#           0x0070DDAB 8B 55 F0 C7 02 00 00 00 00 -> E9 cave + 4 NOP (Stop(1): fclose [edx+0x13C] via engine CRT 0x91C5B3)
+#           0x0070C6BB 8B 95 00 FC FF FF C7 02 00 00 00 00 -> E9 cave + 7 NOP (StartStream: fclose [edx+0x13C] via 0x91C5B3)
+# Counters are polled every 5 s by a helper thread into the COUNTERS / FIRED log lines.
 # Neighbour: perf-lab 0.3.0 detour 0x0072650B (6 bytes) ends 0x16 bytes before the kt site 0x726527.

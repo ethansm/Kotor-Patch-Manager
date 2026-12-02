@@ -69,7 +69,7 @@ Each patch folder has a README with a STATUS banner (track, version, requirement
 
 | Patch | What it does | Track | Version | Requires | Builds |
 |---|---|---|---|---|---|
-| [Engine Robustness Fixes](../Patches/K2RobustnessFixes/README.md) | Thirteen small, independently switchable fixes for crashes and leaks in the Steam/Aspyr KOTOR II engine (resource teardown, script dispatch, network send ring, GUI parsing, save thumbnails, movie loop, script... | Shippable | 0.1.3 | none | Steam |
+| [Engine Robustness Fixes](../Patches/K2RobustnessFixes/README.md) | Fourteen small, independently switchable fixes for crashes and leaks in the Steam/Aspyr KOTOR II engine (resource teardown, script dispatch, network send ring, GUI parsing, save thumbnails, movie loop, script... | Shippable | 0.1.4 | none | Steam |
 | [K2 Activation Fix](../Patches/K2ActivationFix/README.md) | Stops false app-deactivate messages under Proton from stranding the post-movie load screen or leaving engine audio permanently paused after a movie, and prevents multi-movie playlist teardown races. | Shippable | 1.2.2 | none | Steam |
 | [K2 Ebon Hawk Area Script Fix](../Patches/K2EbonHawkAreaScriptFix/README.md) | Runs the Ebon Hawk's own area script in module 012EBO when a third-party Override area file shadows it, which fixes the empty Hawk after the Red Eclipse cutscene on Nar Shaddaa. | Shippable | 1.0.0 | none | Steam |
 | [Mouse Probe](../Patches/MouseProbe/README.md) | Fixes Wine/Wayland mouse-camera problems in KOTOR II (sanitizes bad pitch/yaw deltas, synthesizes double-clicks Wine drops, optional edge warp during camera drag) and logs mouse/camera telemetry for diagnosis. | Shippable | 0.4.1 | none | Steam |
