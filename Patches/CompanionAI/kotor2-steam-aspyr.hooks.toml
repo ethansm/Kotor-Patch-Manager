@@ -1,9 +1,9 @@
 [metadata]
 target_versions = ["6A522E71631DCEE93467BD2010F3B23D9145326E1E2E89305F13AB104DBBFFEF"]
 
-# companion-ai 0.3.0-probe. Windows validated by project design notes (against the live
+# companion-ai 0.3.0-probe. Windows validated by mods678_research/check_windows.py (against the live
 # hooks, ranged-ai, the inventory windows and each other; both executables byte-identical).
-# Designs: project design notes design_ai_engine_fixes.md.
+# Designs: mods678_research/ai_review_2026-10-01/designs/design_ai_trace.md, design_ai_engine_fixes.md.
 # Framework (KotorPatcher wrapper_x86.cpp): the stolen bytes run after the handler; for a consumed-exit hook EAX is
 # excluded from the restore, so EAX = the handler result on both exits (both are EAX-dead, checked).
 
@@ -305,7 +305,7 @@ type = "int"
 # hottest loop, review N2); the cold FM3S/FM3E/FM3R probes below ship (probe_fm3).
 
 # ---------------------------------------------------------------- Phase-4 probes (log only, plain detours, no consumed exit)
-# Designs: project design notes Every flag probe_<name> is in companion_ai.ini.
+# Designs: engine_ai_atlas/PROBE_DESIGN.md. Every flag probe_<name> is in companion_ai.ini.
 
 # P FM2C probe (probe_fm2c, log only): PlotPathInArea 0x55AC80 result 2 (partial) vs 3 (fail) at 0x55B69A.
 [[hooks]]
@@ -480,4 +480,36 @@ exclude_from_restore = []
 
 [[hooks.parameters]]
 source = "ebp"
+type = "int"
+
+# MF1 master attack feat (master_attack_feat): AddAttackActions 0x568540, round-node path (a7 == 0) at 0x5685BF,
+# MOV ECX,[EBP-0xA8] where the clear / no-clear branches meet, before MOVZX ECX,WORD [EBP+0xC] (feat) at 0x5685D9.
+# The handler may write WORD [EBP+0xC] = 53 (Master Flurry, melee) or 26 (Master Rapid Shot, ranged) for a party member's plain attack.
+[[hooks]]
+address = 0x005685BF
+type = "detour"
+function = "CompanionAiMasterFeat"
+original_bytes = [0x8B, 0x8D, 0x58, 0xFF, 0xFF, 0xFF]
+skip_original_bytes = false
+exclude_from_restore = []
+
+[[hooks.parameters]]
+source = "ebp"
+type = "int"
+
+# MF1 round builder: CSWSCreature::CreateNewAttackActions 0x6DA4F0 (per combat round, caller 0x58E990), site 0x6DA9C0 MOV ECX,[EBP-0x9C]
+# after PUSH 1/0x5DC/0/0(feat)/target and before CALL 0x590A50. [esp+4] = feat dword, [EBP-0xA4] = creature (R2_other_attack_creators.md).
+[[hooks]]
+address = 0x006DA9C0
+type = "detour"
+function = "CompanionAiMasterFeatRound"
+original_bytes = [0x8B, 0x8D, 0x64, 0xFF, 0xFF, 0xFF]
+skip_original_bytes = false
+exclude_from_restore = []
+
+[[hooks.parameters]]
+source = "ebp"
+type = "int"
+[[hooks.parameters]]
+source = "esp+0"
 type = "int"

@@ -1,6 +1,6 @@
 # Companion AI
 
-> **STATUS** Track: EXPERIMENTAL. Version 0.3.4-probe (matches manifest.toml).
+> **STATUS** Track: EXPERIMENTAL. Version 0.3.7-probe (matches manifest.toml).
 > **What it does / explores:** Writes a party-AI trace log and applies INI-gated engine AI fixes for companion attack loops, follow-queue bumps, a NULL spell-row crash, and cast-queue handling.
 > **Requires:** kotor2_steam_aspyr (Steam/Aspyr build, hash pinned in manifest.toml); Patch Manager with mod-config; `Common` headers (SafeRead.h, Effects.h, GameAddr.h). No other mod required or conflicting.
 > **Known limits:** Perception throttle is off by default. Flurry bonus attacks are not addressed. Log-only probes add log volume. Unit tests and the upstream validator have not been run as part of this patch's PR cut.
@@ -14,6 +14,7 @@
 - Cast-family guard (`cast_family_guard`) and cast-queue newest rule (`cast_queue_newest`).
 - Opt-in perception throttle (`p1`, `p1_interval_ms`).
 - Mod Configuration page: toggles the main fix flags; it rewrites the keys in `companion_ai.ini`.
+- Behavior journal (`behavior_log=1`): one `BJ` line per companion action change in `companion-ai_journal.txt`, appended across sessions and rolled to `companion-ai_history\` at 16 MB; each start saves the previous session's log there (`history_keep=40`) (0.3.7-probe).
 
 ## Configuration
 `companion_ai.ini` (section `[CompanionAI]`). All flags 0 = vanilla behaviour. Main keys:

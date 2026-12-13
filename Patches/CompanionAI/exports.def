@@ -32,4 +32,6 @@ EXPORTS
     CompanionAiCastGuard
     CompanionAiCastQueueNewest
     CompanionAiPartyAttackGuard
+    CompanionAiMasterFeat
+    CompanionAiMasterFeatRound
     KPatchInit

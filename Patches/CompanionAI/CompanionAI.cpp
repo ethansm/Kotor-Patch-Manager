@@ -1,5 +1,5 @@
 // Companion AI (Steam Aspyr build 6A522E71...): party-AI trace layer + engine AI fixes, one DLL,
-// one INI (companion_ai.ini), one log (ai_trace.txt). Designs: project design notes (not in this repo).
+// one INI (companion_ai.ini), one log (ai_trace.txt). Designs: mods678_research/ai_review_2026-10-01/
 // designs/design_ai_trace.md and design_ai_engine_fixes.md (user decisions in that folder's README.md).
 //
 // Every behaviour has an INI flag; all flags 0 = vanilla. The INI is re-checked at most once a second (file time and
@@ -73,7 +73,7 @@ KP_LOG_PATCH("companion-ai");
 namespace {
 
 using cai::Invalid;
-constexpr const char* Version = "0.3.4-probe";
+constexpr const char* Version = "0.3.7-probe";
 
 // ---- game globals and functions (conventions from the raw .asm)
 constexpr int G_VM = 0x00A1B4A8;            // CVirtualMachine*
@@ -241,9 +241,9 @@ void logConfig(DWORD now, const char* why) {
           c.printsAllScripts, c.partyOnly, tags, c.logAll, c.enginePrint, c.logAur, c.dedupeMs, c.maxLinesPerSec, c.maxFileMb, c.flushMs,
           c.a1BurstThreshold, c.a1RateThreshold, c.engineVerbose, c.summarySec, c.p1DetailLines);
     eline(now, "# config fixes a1=%d a1_stances=%x a1_party_only=%d a1_retarget=%d a1_retarget_stances=%x a1_retarget_strict=%d a1_rethink_ms=%d p1=%d "
-               "p1_interval_ms=%d fm1=%d fm1_rethink_ms=%d fm4=%d%s a4=%d c1=%d c1_party_only=%d a3=%d cast_family_guard=%d cast_queue_newest=%d log=%d debug_log=%d",
+               "p1_interval_ms=%d fm1=%d fm1_rethink_ms=%d fm4=%d%s a4=%d c1=%d c1_party_only=%d a3=%d cast_family_guard=%d cast_queue_newest=%d master_attack_feat=%d log=%d debug_log=%d",
           c.a1, c.a1Stances, c.a1PartyOnly, c.a1Retarget, c.a1RetargetStances, c.a1RetargetStrict, c.a1RethinkMs, c.p1, c.p1IntervalMs, c.fm1, c.fm1RethinkMs,
-          c.fm4, c.fm4Requested > 1 ? " (requested mode not built: vanilla)" : "", c.a4, c.c1, c.c1PartyOnly, c.a3, c.castFamilyGuard, c.castQueueNewest, c.log,
+          c.fm4, c.fm4Requested > 1 ? " (requested mode not built: vanilla)" : "", c.a4, c.c1, c.c1PartyOnly, c.a3, c.castFamilyGuard, c.castQueueNewest, c.masterAttackFeat, c.log,
           c.debugLog);
     eline(now, "# config probes fm2c=%d fm2f=%d fm2r=%d fm3=%d rs=%d p2=%d pf=%d rar=%d shx=%d ss1=%d gca=%d party=%d a1x=%d lines=%d", c.probeFm2c,
           c.probeFm2f, c.probeFm2r, c.probeFm3, c.probeRs, c.probeP2, c.probePf, c.probeRar, c.probeShx, c.probeSs1, c.probeGca, c.probeParty,
@@ -385,7 +385,7 @@ struct Stats {
     unsigned a1Would = 0, a1End = 0, a1Retarget = 0, a1NonCand = 0, a1Unread = 0, a1Ctrl = 0;   // a1*: silent returns = vanilla
     unsigned p1Checks = 0, p1Allowed = 0, p1Throttled = 0, p1Runs = 0, p1Resets = 0;
     unsigned fm1Keep = 0, fm1Clear = 0, fm1PartySkip = 0, fm4Snap = 0, fm4Restore = 0, a4 = 0, c1Restart = 0, c1Vanilla = 0, c1Capped = 0, a3 = 0;
-    unsigned g1Checks = 0, g1Drops = 0, g1Bad = 0, f4Checks = 0, f4Drops = 0, f4Nodes = 0, f4Bad = 0;   // G1 / F4: always counted (debug_log only adds D lines)
+    unsigned g1Checks = 0, g1Drops = 0, g1Bad = 0, f4Checks = 0, f4Drops = 0, f4Nodes = 0, f4Bad = 0, mfSwaps = 0, mfSkips = 0;   // G1 / F4: always counted (debug_log only adds D lines)
 };
 Stats g_st, g_stLast;
 DWORD g_lastSummary = 0;
@@ -464,11 +464,11 @@ void summary(DWORD now) {
         eline(now, "t=%lu S lines=%llu dropped=%llu deduped=%llu capDropped=%llu | flips=%u prints=%u aur=%u e1=%u e1spins=%u e1b=%u e2=%u e3=%u | "
                    "a1{would=%u end=%u retarget=%u silent{nonCand=%u unread=%u ctrl=%u}} p1{checks=%u allowed=%u throttled=%u runs=%u resets=%u} "
                    "fm1{keep=%u clear=%u partySkip=%u} fm4{snap=%u restore=%u} a4=%u c1{restart=%u vanilla=%u capped=%u} a3=%u "
-                   "g1=%u/%u f4=%u/%u f4nodes=%u g1bad=%u f4bad=%u",
+                   "g1=%u/%u f4=%u/%u f4nodes=%u g1bad=%u f4bad=%u mf1{swap=%u skip=%u}",
               now, g_gate.totalLines, g_gate.totalDropped, g_gate.totalDeduped, g_gate.totalCapDropped, s.flips, s.prints, s.aur, s.e1,
               s.e1spins, s.e1b, s.e2, s.e3, s.a1Would, s.a1End, s.a1Retarget, s.a1NonCand, s.a1Unread, s.a1Ctrl, s.p1Checks, s.p1Allowed,
               s.p1Throttled, s.p1Runs, s.p1Resets, s.fm1Keep, s.fm1Clear, s.fm1PartySkip, s.fm4Snap, s.fm4Restore, s.a4, s.c1Restart, s.c1Vanilla, s.c1Capped, s.a3,
-              s.g1Drops, s.g1Checks, s.f4Drops, s.f4Checks, s.f4Nodes, s.g1Bad, s.f4Bad);
+              s.g1Drops, s.g1Checks, s.f4Drops, s.f4Checks, s.f4Nodes, s.g1Bad, s.f4Bad, s.mfSwaps, s.mfSkips);
         g_stLast = s;
     }
     for (auto& t : g_tr)
@@ -898,6 +898,38 @@ void reAnchor(DWORD now) {
     logConfig(now, "rotate");
 }
 
+
+// Persist the previous session: the core keeps one .1 generation, so each start copies companion-ai_log.txt.1 to companion-ai_history\<mtime>.txt
+// (never overwritten; newest history_keep kept). Runs once, after the core rotated and before the new session header.
+void persistPrevSession(DWORD now) {
+    int keep = g_cfg.historyKeep;
+    if (keep <= 0) return;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA("companion-ai_log.txt.1", GetFileExInfoStandard, &fa) || !fa.nFileSizeLow) return;
+    CreateDirectoryA("companion-ai_history", nullptr);
+    FILETIME lt; SYSTEMTIME st;
+    FileTimeToLocalFileTime(&fa.ftLastWriteTime, &lt); FileTimeToSystemTime(&lt, &st);
+    char dst[MAX_PATH];
+    snprintf(dst, sizeof dst, "companion-ai_history\\%04d%02d%02d_%02d%02d%02d_%lu.txt", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+             static_cast<unsigned long>(fa.nFileSizeLow));
+    bool copied = CopyFileA("companion-ai_log.txt.1", dst, TRUE) != 0;   // fails if this exact generation is already saved
+    // prune: names sort by date; delete the oldest beyond keep
+    char names[600][64]; int n = 0;
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA("companion-ai_history\\*.txt", &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do { if (n < 600) { snprintf(names[n], sizeof names[n], "%s", fd.cFileName); ++n; } } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    for (int a = 1; a < n; ++a) for (int b = a; b > 0 && strcmp(names[b - 1], names[b]) > 0; --b) { char tmp[64]; memcpy(tmp, names[b], 64); memcpy(names[b], names[b - 1], 64); memcpy(names[b - 1], tmp, 64); }
+    int removed = 0;
+    for (int k = 0; k < n - keep; ++k) {
+        char p[MAX_PATH]; snprintf(p, sizeof p, "companion-ai_history\\%s", names[k]);
+        if (DeleteFileA(p)) ++removed;
+    }
+    eline(now, "t=%lu HIST prev session %s -> %s (%lu B) kept=%d removed=%d", now, copied ? "saved" : "already saved", dst,
+          static_cast<unsigned long>(fa.nFileSizeLow), n - removed, removed);
+}
+
 void startSession() {
     Lock lk;
     if (g_started) return;
@@ -905,6 +937,7 @@ void startSession() {
     DWORD now = GetTickCount();
     sessionHeader(now);
     loadIni(now, true);
+    persistPrevSession(now);
     g_lastSummary = now;
     g_ready = true;
 }
@@ -1119,6 +1152,75 @@ extern "C" void __cdecl CompanionAiCastQueueNewest(int ebp) {
         reinterpret_cast<void(__cdecl*)(void*)>(FnOpDelete)(reinterpret_cast<void*>(a));
     }
     if (dropped) ++g_st.f4Drops;
+}
+
+// MF1 (master_attack_feat). AddAttackActions 0x568540, round-node path (mode a7 == 0) at 0x5685BF: MOV ECX,[EBP-0xA8] where the
+// clear branch and the no-clear branch meet, before 0x5685D9 MOVZX ECX,WORD [EBP+0xC] pushes the feat for CombatRound::AddAttackAction
+// 0x590A50 (feat != 0 -> round node type 0xB, node+0x5C = feat; the same node ActionUseTalentOnObject's feat branch 0x57D8B0 builds).
+// Creature = [EBP-0xA8] (ECX saved at 0x568568), feat = WORD [EBP+0xC]. Writing the feat word turns a plain AI attack into
+// Master Flurry (melee weapon) or Master Rapid Shot (ranged weapon). The engine does no weapon-fit check on this path
+// (research R1_add_attack_actions.md Q3), so the weapon test here is the only one. Plain detour: the stolen MOV runs as vanilla.
+constexpr int CrInventory = 0x1150;
+constexpr uint32_t SlotMainHand = 0x10;
+constexpr int BaseWeaponWield = 0x08, BaseRanged = 0x1A;   // baseitems row: WeaponWield u8 (1-3 melee, 4-6 ranged), RangedWeapon u8
+constexpr int FnHasFeat = 0x006B83F0;                      // CSWSCreatureStats::HasFeat thiscall(stats, u16) RET 4 (char-effects uses it live)
+int mfWeaponKind(int cr) {
+    int inv = rd<int>(cr, CrInventory);
+    if (!inv || !saferead::probeRead(7, reinterpret_cast<const void*>(inv), 0x20)) return cai::WkUnknown;
+    int item = reinterpret_cast<Fn1>(gameaddr::InvGetItemInSlot)(inv, static_cast<int>(SlotMainHand));
+    if (!item || !saferead::probeRead(7, reinterpret_cast<const void*>(item), 0x20)) return cai::WkUnknown;
+    int base = reinterpret_cast<Fn0>(gameaddr::GetBaseItem)(item);
+    if (!base) return cai::WkUnknown;
+    unsigned char ww = rd<unsigned char>(base, BaseWeaponWield, 0), ranged = rd<unsigned char>(base, BaseRanged, 0);
+    if (ranged || (ww >= 4 && ww <= 6)) return cai::WkRanged;
+    if (ww >= 1 && ww <= 3) return cai::WkMelee;
+    return cai::WkUnknown;
+}
+bool mfHasFeat(int stats, int feat) {
+    if (!stats || !saferead::probeRead(7, reinterpret_cast<const void*>(stats), 0x40)) return false;
+    return reinterpret_cast<int(__thiscall*)(int, uint16_t)>(FnHasFeat)(stats, static_cast<uint16_t>(feat)) != 0;
+}
+// Shared MF1 decision for both attack-node builders. Returns the feat to write (0 = leave the attack plain).
+int mfDecide(int cr, int featArg, int tgt, DWORD now, int site) {
+    cai::MfInput in; in.enabled = true;
+    in.featArg = featArg;
+    if (in.featArg) return 0;                                  // a scripted / player feat attack: vanilla
+    if (!cr || rd<int>(cr, ObType, 0) != ObjTypeCreature) return 0;
+    in.party = rd<int>(cr, CrParty) != 0;
+    if (!in.party) return 0;                                   // enemies stay vanilla, no log
+    int id = rd<int>(cr, ObId, 0), ctrl = Invalid;
+    in.controlled = !controlledId(&ctrl) || ctrl == id;        // controlled id unknown = treat as controlled (never touch player input)
+    if (!in.controlled) {
+        in.weapon = mfWeaponKind(cr);
+        int stats = rd<int>(cr, CrStats);
+        if (in.weapon == cai::WkMelee) in.hasMasterFlurry = mfHasFeat(stats, cai::FeatMasterFlurry);
+        else if (in.weapon == cai::WkRanged) in.hasMasterRapid = mfHasFeat(stats, cai::FeatMasterRapidShot);
+    }
+    int why = 0;
+    int feat = cai::chooseMasterFeat(in, &why);
+    if (feat) ++g_st.mfSwaps; else ++g_st.mfSkips;
+    if (g_cfg.debugLog && why != cai::MfControlled && id && id != Invalid)
+        tline(now, cai::dbgKey(id, 0x4D46 + feat + site * 0x100, why), "t=%lu D MF1%s cr=%08x tgt=%08x weapon=%d -> %s feat=%d",
+              now, site ? "r" : "", id, tgt, in.weapon, cai::mfReasonName(why), feat);
+    return feat;
+}
+// Site 0: AddAttackActions round-node path (script / leader-ordered attacks).
+extern "C" void __cdecl CompanionAiMasterFeat(int ebp) {
+    saferead::beginScope();
+    DWORD now = GetTickCount(); tick(now);
+    if (!g_cfg.masterAttackFeat) return;
+    int feat = mfDecide(fr<int>(ebp, -0xA8), fr<uint16_t>(ebp, 0xC), fr<int>(ebp, 8), now, 0);
+    if (feat) frw<uint16_t>(ebp, 0xC, static_cast<uint16_t>(feat));
+}
+// Site 1: CSWSCreature::CreateNewAttackActions 0x6DA4F0, the per-round builder (called from 0x58E990 every combat round).
+// Hook 0x6DA9C0 (MOV ECX,[EBP-0x9C]) sits after PUSH 1 / PUSH 0x5DC / PUSH 0 / PUSH 0(feat) / PUSH target, before CALL 0x590A50:
+// [esp+0] = target, [esp+4] = feat dword (0 here). Creature = [EBP-0xA4] (reloaded at 0x6DA9CB).
+extern "C" void __cdecl CompanionAiMasterFeatRound(int ebp, int esp) {
+    saferead::beginScope();
+    DWORD now = GetTickCount(); tick(now);
+    if (!g_cfg.masterAttackFeat || !esp) return;
+    int feat = mfDecide(fr<int>(ebp, -0xA4), fr<uint16_t>(esp, 4), fr<int>(esp, 0), now, 1);
+    if (feat) frw<uint16_t>(esp, 4, static_cast<uint16_t>(feat));
 }
 
 // QL26. HandlePlayerToServerInputMessage 0x65BE70 at 0x65C220: CMP [EBP-0x28C], 0x7F000000 before JNZ 0x65C266.
@@ -1794,8 +1896,70 @@ extern "C" void __cdecl CompanionAiProbePartyFlag(int ebp) {
 
 // RAR. RunActions 0x5D56B0 at 0x5D6A60 (HOT: per executed action; the stolen CMP re-runs after this): object [EBP-0x1A8], action type
 // [EBP-0x18], result [EBP-0x1C]. Histogram per creature (PRS RAR), a queued move under a SetState (MOVESTATE) and stuck requeues (REQ).
+
+// Behavior journal (BJ). RunActions 0x5D56B0 probe site 0x5D6A60: node = [EBP-0x40], type = node+0, res [EBP-0x1C] (R3_runactions_fields.md).
+// Cast node: spell +0x38 (probable), target +0x4C; attack (type 0x0C) target +0x3C (probable). Raw words are logged so a wrong guess is visible.
+// A move (type 1 / 0x11) soon after a cast / attack is flagged APPROACH, with the distance to the last cast / attack target.
+struct JTrack { int id; unsigned prev[4]; unsigned lastType; DWORD lastLog, lastAct; int actTgt, actType; float lastD; };
+JTrack g_jt[24];
+HANDLE g_jh = INVALID_HANDLE_VALUE;
+unsigned long long g_jBytes = 0;
+constexpr unsigned long long JournalCap = 16ull << 20;
+void jOpen() {
+    g_jh = CreateFileA("companion-ai_journal.txt", FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER sz; g_jBytes = (g_jh != INVALID_HANDLE_VALUE && GetFileSizeEx(g_jh, &sz)) ? static_cast<unsigned long long>(sz.QuadPart) : 0;
+}
+void jWrite(const char* s, int n) {   // caller holds the Lock
+    if (g_jh == INVALID_HANDLE_VALUE) { jOpen(); if (g_jh == INVALID_HANDLE_VALUE) return; }
+    if (g_jBytes + n + 1 > JournalCap) {
+        CloseHandle(g_jh); g_jh = INVALID_HANDLE_VALUE;
+        CreateDirectoryA("companion-ai_history", nullptr);
+        char dst[MAX_PATH]; snprintf(dst, sizeof dst, "companion-ai_history\\journal_%lu.txt", static_cast<unsigned long>(GetTickCount()));
+        MoveFileA("companion-ai_journal.txt", dst);
+        jOpen(); if (g_jh == INVALID_HANDLE_VALUE) return;
+    }
+    char line[1100]; int m = n < 1090 ? n : 1090; memcpy(line, s, m); line[m++] = '\n';
+    DWORD w = 0; WriteFile(g_jh, line, m, &w, nullptr); g_jBytes += m;
+}
+float jDist(int cr, int tgtId) {
+    int to = tgtId && tgtId != Invalid ? gameObject(tgtId) : 0;
+    if (!to) return -1.f;
+    float a[3], b[3];
+    for (int i = 0; i < 3; ++i)
+        if (!saferead::readAt<float>(10, static_cast<uintptr_t>(cr), CrPos + 4 * i, &a[i]) || !saferead::readAt<float>(10, static_cast<uintptr_t>(to), CrPos + 4 * i, &b[i])) return -1.f;
+    return __builtin_sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+void behaviorJournal(int cr, int id, int party, int node, int res, DWORD now) {
+    if (!g_cfg.behaviorLog || !party || !node) return;
+    unsigned type = rd<unsigned>(node, 0, 0xFFFFFFFFu);
+    if (type == 0xFFFFFFFFu) return;
+    JTrack* t = nullptr; JTrack* free_ = nullptr;
+    for (auto& e : g_jt) { if (e.id == id) { t = &e; break; } if (!e.id && !free_) free_ = &e; }
+    if (!t) { t = free_ ? free_ : &g_jt[id & 23]; memset(t, 0, sizeof *t); t->id = id; t->lastType = 0xFFFFFFFFu; }
+    const bool isMove = type == 1 || type == 0x11, isAct = type == 0x0C || type == 0x0F;
+    int n38 = rd<int>(node, 0x38, 0), n3c = rd<int>(node, 0x3C, 0), n4c = rd<int>(node, 0x4C, 0);
+    if (isAct) { t->actTgt = type == 0x0F ? n4c : n3c; t->actType = int(type); t->lastAct = now; t->lastD = jDist(cr, t->actTgt); }
+    bool approach = isMove && t->lastAct && now - t->lastAct < 4000;
+    bool change = type != t->lastType || now - t->lastLog > 1500;
+    if (!change && !approach) return;
+    bool again = type == t->lastType && now - t->lastLog <= 1500;
+    if (again && !(approach && now - t->lastLog > 400)) return;
+    float d = isAct ? t->lastD : (approach ? jDist(cr, t->actTgt) : -1.f);
+    int ctrl = Invalid; bool isCtl = !controlledId(&ctrl) || ctrl == id;
+    char b[600];
+    int n = snprintf(b, sizeof b, "t=%lu BJ cr=%08x%s type=%x res=%d prev=%x,%x,%x,%x n38=%x n3c=%08x n4c=%08x d=%.1f wk=%d mv=%d st=%d%s", now, id, isCtl ? "(ctl)" : "",
+                     type, res, t->prev[0], t->prev[1], t->prev[2], t->prev[3], n38, n3c, n4c, d, mfWeaponKind(cr), rd<int>(cr, CrMoving, -1),
+                     int(rd<unsigned char>(cr, CrSetState)), approach ? " APPROACH" : "");
+    if (n < 0) return;
+    if (type != t->lastType) { t->prev[3] = t->prev[2]; t->prev[2] = t->prev[1]; t->prev[1] = t->prev[0]; t->prev[0] = t->lastType == 0xFFFFFFFFu ? 0 : t->lastType; }
+    t->lastType = type; t->lastLog = now;
+    Lock lk;
+    jWrite(b, n);
+    if (g_cfg.debugLog) tline(now, 0, "%s", b);
+}
+
 extern "C" void __cdecl CompanionAiProbeRunActions(int ebp) {
-    if (!g_cfg.probeRar) return;
+    if (!g_cfg.probeRar && !g_cfg.behaviorLog) return;
     int obj = fr<int>(ebp, -0x1A8);
     if (!obj) return;
     saferead::beginScope();   // before tick() and before the object reads (audit safety 1 + 2)
@@ -1809,6 +1973,7 @@ extern "C" void __cdecl CompanionAiProbeRunActions(int ebp) {
     RarTrack* t = rarTrack(id, now);
     t->ispc = rd<int>(obj, CrIsPC);
     if (t->ispc == 1) g_pcSeen = id;
+    if (g_cfg.behaviorLog) behaviorJournal(obj, id, party, fr<int>(ebp, -0x40), res, now);
     ++t->n; ++t->cnt[cai::rarIndex(type, res)]; t->lastType = type;
     if (res == 1 && type == t->runType) ++t->run; else { t->runType = type; t->run = res == 1 ? 1u : 0u; }
     if (t->run == 200 && t->reqLogged < 10) {

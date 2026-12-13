@@ -209,6 +209,8 @@ struct Config {
     bool printsAllScripts = false, partyOnly = true, logAll = false, enginePrint = true, logAur = true;
     NameList tags;
     int dedupeMs = 1000, maxLinesPerSec = 200, maxFileMb = 64, flushMs = 250;
+    bool behaviorLog = true;   // behavior journal: companion-ai_journal.txt (never rotated per session)
+    int historyKeep = 40;   // previous-session logs kept in companion-ai_history\ (0 = off)
     int a1BurstThreshold = 4, a1RateThreshold = 400;
     bool engineVerbose = false;
     int summarySec = 10, p1DetailLines = 20;
@@ -223,6 +225,7 @@ struct Config {
     bool c1 = true, c1PartyOnly = true;
     bool a3 = false;
     bool castFamilyGuard = true;   // G1 (cast_family_guard, WI-136): a party member does not rebuild a buff whose family is active on it
+    bool masterAttackFeat = true;  // MF1 (master_attack_feat): a party member's plain AI attack uses Master Flurry / Master Rapid Shot when it has it
     bool castQueueNewest = true;   // F4 (cast_queue_newest, WI-143): a party member's new spell round node drops its older pending spell nodes
     bool log = true;            // fix event lines (A1/FM1/FM4/A4/A3) and the summaries
     bool debugLog = true;       // debug_log: D lines (every G1/F4 decision with its reason, skip reasons) and the party script "Party D" prints
@@ -257,6 +260,8 @@ inline void parseConfig(const IniTable& t, Config& c) {
     c.dedupeMs = clampi(t.getInt("dedupe_ms", c.dedupeMs), 0, 600000);
     c.maxLinesPerSec = clampi(t.getInt("max_lines_per_sec", c.maxLinesPerSec), 1, 100000);
     c.maxFileMb = clampi(t.getInt("max_file_mb", c.maxFileMb), 1, 4000);
+    c.behaviorLog = t.getBool("behavior_log", c.behaviorLog);
+    c.historyKeep = clampi(t.getInt("history_keep", c.historyKeep), 0, 500);
     c.flushMs = clampi(t.getInt("flush_ms", c.flushMs), 0, 60000);
     c.a1BurstThreshold = clampi(t.getInt("a1_burst_threshold", c.a1BurstThreshold), 2, 100000);
     c.a1RateThreshold = clampi(t.getInt("a1_rate_threshold", c.a1RateThreshold), 2, 1000000);
@@ -284,6 +289,7 @@ inline void parseConfig(const IniTable& t, Config& c) {
     c.a3 = t.getBool("a3", c.a3);
     c.castFamilyGuard = t.getBool("cast_family_guard", c.castFamilyGuard);
     c.castQueueNewest = t.getBool("cast_queue_newest", c.castQueueNewest);
+    c.masterAttackFeat = t.getBool("master_attack_feat", c.masterAttackFeat);
     c.log = t.getBool("log", c.log);
     c.debugLog = t.getBool("debug_log", c.debugLog);
     c.probeFm2c = t.getBool("probe_fm2c", c.probeFm2c);
@@ -306,13 +312,13 @@ inline bool sameConfig(const Config& a, const Config& b) {
     return a.trace == b.trace && a.scripts == b.scripts && a.enginePoints == b.enginePoints && a.traceScripts == b.traceScripts &&
            a.shipScope == b.shipScope && a.printsAllScripts == b.printsAllScripts && a.partyOnly == b.partyOnly && a.logAll == b.logAll &&
            a.enginePrint == b.enginePrint && a.logAur == b.logAur && a.tags == b.tags && a.dedupeMs == b.dedupeMs &&
-           a.maxLinesPerSec == b.maxLinesPerSec && a.maxFileMb == b.maxFileMb && a.flushMs == b.flushMs &&
+           a.maxLinesPerSec == b.maxLinesPerSec && a.maxFileMb == b.maxFileMb && a.historyKeep == b.historyKeep && a.behaviorLog == b.behaviorLog && a.flushMs == b.flushMs &&
            a.a1BurstThreshold == b.a1BurstThreshold && a.a1RateThreshold == b.a1RateThreshold && a.engineVerbose == b.engineVerbose &&
            a.summarySec == b.summarySec && a.p1DetailLines == b.p1DetailLines && a.a1 == b.a1 && a.a1Stances == b.a1Stances &&
            a.a1PartyOnly == b.a1PartyOnly && a.a1Retarget == b.a1Retarget && a.a1RetargetStances == b.a1RetargetStances &&
            a.a1RethinkMs == b.a1RethinkMs && a.a1RetargetStrict == b.a1RetargetStrict && a.p1 == b.p1 && a.p1IntervalMs == b.p1IntervalMs && a.fm1 == b.fm1 &&
            a.fm1RethinkMs == b.fm1RethinkMs && a.fm4 == b.fm4 && a.fm4Requested == b.fm4Requested && a.a4 == b.a4 && a.c1 == b.c1 &&
-           a.c1PartyOnly == b.c1PartyOnly && a.a3 == b.a3 && a.castFamilyGuard == b.castFamilyGuard && a.castQueueNewest == b.castQueueNewest && a.log == b.log && a.debugLog == b.debugLog &&
+           a.c1PartyOnly == b.c1PartyOnly && a.a3 == b.a3 && a.castFamilyGuard == b.castFamilyGuard && a.castQueueNewest == b.castQueueNewest && a.masterAttackFeat == b.masterAttackFeat && a.log == b.log && a.debugLog == b.debugLog &&
            a.probeFm2c == b.probeFm2c && a.probeFm2f == b.probeFm2f &&
            a.probeFm2r == b.probeFm2r && a.probeFm3 == b.probeFm3 && a.probeRs == b.probeRs && a.probeP2 == b.probeP2 &&
            a.probePf == b.probePf && a.probeRar == b.probeRar && a.probeShx == b.probeShx && a.probeSs1 == b.probeSs1 &&
@@ -348,6 +354,16 @@ default = 1
 ini = "companion_ai.ini"
 section = "CompanionAI"
 key = "cast_queue_newest"
+
+[[row]]
+id = "master_attack_feat"
+kind = "toggle"
+label = "Master Flurry / Rapid Shot"
+desc = "Companions use Master Flurry (melee) or Master Rapid Shot (ranged) instead of plain attacks."
+default = 1
+ini = "companion_ai.ini"
+section = "CompanionAI"
+key = "master_attack_feat"
 
 [[row]]
 id = "a1"
@@ -980,5 +996,45 @@ struct ProbeCap {
 
 // Copy a C string of at most cap-1 chars, replacing control characters so a log line stays one line.
 inline void sanitize(char* s) { for (; *s; ++s) if ((unsigned char)*s < 0x20) *s = ' '; }
+
+// ---------------------------------------------------------------- MF1 master attack feat (master_attack_feat)
+// A party member's plain AI attack (AddAttackActions with feat 0) becomes Master Flurry (melee weapon) or Master Rapid Shot
+// (ranged weapon) when the creature has that feat. Both give the extra attack with no penalty, so they always beat a plain
+// attack. feat.2da rows: 53 = WHIRLWIND_ATTACK (Master Flurry, prereq 11 Flurry -> 91 Improved), 26 = MULTI_SHOT (Master Rapid
+// Shot, prereq 30 Rapid Shot -> 92 Improved). The controlled character and any attack that already names a feat stay vanilla.
+constexpr int FeatMasterFlurry = 53, FeatMasterRapidShot = 26;
+enum WeaponKind { WkUnknown = 0, WkMelee, WkRanged };
+enum MfReason { MfSwap = 0, MfOff, MfNotParty, MfControlled, MfHasFeat, MfWeaponUnknown, MfNoFeat, MfCount };
+inline const char* mfReasonName(int r) {
+    switch (r) {
+    case MfSwap: return "swap";
+    case MfOff: return "off";
+    case MfNotParty: return "not-party";
+    case MfControlled: return "controlled";
+    case MfHasFeat: return "feat-given";
+    case MfWeaponUnknown: return "weapon-unknown";
+    case MfNoFeat: return "no-master-feat";
+    default: return "?";
+    }
+}
+struct MfInput {
+    bool enabled = false, party = false, controlled = false;
+    int featArg = 0;                 // the feat AddAttackActions was called with (0 = plain attack)
+    int weapon = WkUnknown;
+    bool hasMasterFlurry = false, hasMasterRapid = false;
+};
+// Returns the feat to pass (0 = leave the call unchanged) and the reason in *why.
+inline int chooseMasterFeat(const MfInput& in, int* why) {
+    int r; int feat = 0;
+    if (!in.enabled) r = MfOff;
+    else if (!in.party) r = MfNotParty;
+    else if (in.controlled) r = MfControlled;
+    else if (in.featArg != 0) r = MfHasFeat;
+    else if (in.weapon == WkMelee) { if (in.hasMasterFlurry) { feat = FeatMasterFlurry; r = MfSwap; } else r = MfNoFeat; }
+    else if (in.weapon == WkRanged) { if (in.hasMasterRapid) { feat = FeatMasterRapidShot; r = MfSwap; } else r = MfNoFeat; }
+    else r = MfWeaponUnknown;
+    if (why) *why = r;
+    return feat;
+}
 
 } // namespace cai
