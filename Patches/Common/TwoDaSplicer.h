@@ -203,8 +203,13 @@ inline uint32_t spliceRows(const uint8_t* baseBuf, size_t baseLen,
 
     uint32_t newNumRows = base.numRows;
     if (hasPatchRows && maxPatchRow >= newNumRows) {
+        if (maxPatchRow == 0xFFFFFFFFu) return 0;  // +1 would wrap to 0
         newNumRows = maxPatchRow + 1;
     }
+    // The vectors below are sized by newNumRows: cap absurd row counts instead of
+    // allocating gigabytes (or indexing rowHasPatch out of bounds after a wrap).
+    if (newNumRows > (1u << 20)) return 0;
+    if (base.numCols > 0 && newNumRows > (SIZE_MAX / 2) / base.numCols) return 0;
 
     std::vector<bool> rowHasPatch(newNumRows, false);
     if (patches && numPatches > 0) {
