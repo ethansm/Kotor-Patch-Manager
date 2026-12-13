@@ -1,9 +1,9 @@
 [patch]
 id = "k2-ebon-hawk-area-script-fix"
 name = "K2 Ebon Hawk Area Script Fix"
-version = "1.0.0"
+version = "1.1.0"
 author = "ethansm"
-description = "Runs the Ebon Hawk's own area script in module 012EBO when a third-party Override area file shadows it, which fixes the empty Hawk after the Red Eclipse cutscene on Nar Shaddaa."
+description = "Runs each module's own area script when a third-party Override area file shadows it: k_012_enter in 012EBO and k_004_heart in 004EBO, which fixes the empty Hawk after the Red Eclipse cutscene on Nar Shaddaa."
 
 requires = []
 conflicts = []

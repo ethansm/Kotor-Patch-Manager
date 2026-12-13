@@ -1,7 +1,8 @@
 // K2EbonHawkAreaScriptFix.cpp -- Red Eclipse softlock fix (Nar Shaddaa, 301NAR). See README.md.
 //
 // One hook: CVirtualMachine::RunScript, after its prologue. In module 012EBO the area script
-// k_003ebo_enter (pulled in by a third-party Override/003ebo.are) is swapped for k_012_enter.
+// k_003ebo_enter (pulled in by a third-party Override/003ebo.are) is swapped for k_012_enter;
+// in module 004EBO the shadowed k_ebo_user is swapped for k_004_heart (1.1.0).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -22,11 +23,16 @@ struct ExoString {
 constexpr char kShadowScript[] = "k_003ebo_enter";  // run by the Override-shadowed area
 constexpr char kOwnScript[] = "k_012_enter";        // the script 012EBO owns
 constexpr char kModule[] = "012ebo";
+constexpr char kShadowScript2[] = "k_ebo_user";     // 004EBO OnUserDefined under the same shadow
+constexpr char kOwnScript2[] = "k_004_heart";       // the script 004EBO owns
+constexpr char kModule2[] = "004ebo";
 
 // Replacement name handed back to RunScript. Static, so it outlives the hook call. It is only ever written
 // with kOwnScript, so a nested RunScript call that swaps again rewrites the same bytes.
 char g_swapText[sizeof kOwnScript];
 ExoString g_swapExo = {g_swapText, static_cast<int>(sizeof kOwnScript) - 1};
+char g_swapText2[sizeof kOwnScript2];
+ExoString g_swapExo2 = {g_swapText2, static_cast<int>(sizeof kOwnScript2) - 1};
 
 bool readable(uintptr_t addr, size_t n) {
     return addr != 0 && !IsBadReadPtr(reinterpret_cast<const void*>(addr), n);
@@ -75,18 +81,26 @@ void __cdecl EbonHawkRunScript(int ebp) {
     uintptr_t frame = static_cast<uint32_t>(ebp);
     uint32_t scriptPtr = 0;
     if (!readU32(frame + 8, &scriptPtr) || !readable(scriptPtr, sizeof(ExoString))) return;
-    // Fast path for the many other scripts: only the length is read unless it matches.
-    if (reinterpret_cast<const ExoString*>(scriptPtr)->len != static_cast<int>(sizeof kShadowScript) - 1) return;
+    // Fast path for the many other scripts: only the length is read unless it matches one of the shadowed names.
+    const int len = reinterpret_cast<const ExoString*>(scriptPtr)->len;
+    const bool first = len == static_cast<int>(sizeof kShadowScript) - 1;
+    const bool second = len == static_cast<int>(sizeof kShadowScript2) - 1;
+    if (!first && !second) return;
 
     char name[sizeof kShadowScript + 1];
-    if (!readName(scriptPtr, name, sizeof name) || strcmp(name, kShadowScript) != 0) return;
-
-    char module[16];
-    if (!moduleName(module, sizeof module) || strcmp(module, kModule) != 0) return;
-
-    // Point the script argument at the replacement name. RunScript reads this slot after the hook returns.
-    memcpy(g_swapText, kOwnScript, sizeof kOwnScript);
-    *reinterpret_cast<uint32_t*>(frame + 8) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_swapExo));
+    if (!readName(scriptPtr, name, sizeof name)) return;
+    if (first && strcmp(name, kShadowScript) == 0) {
+        char module[16];
+        if (!moduleName(module, sizeof module) || strcmp(module, kModule) != 0) return;
+        // Point the script argument at the replacement name. RunScript reads this slot after the hook returns.
+        memcpy(g_swapText, kOwnScript, sizeof kOwnScript);
+        *reinterpret_cast<uint32_t*>(frame + 8) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_swapExo));
+    } else if (second && strcmp(name, kShadowScript2) == 0) {
+        char module[16];
+        if (!moduleName(module, sizeof module) || strcmp(module, kModule2) != 0) return;
+        memcpy(g_swapText2, kOwnScript2, sizeof kOwnScript2);
+        *reinterpret_cast<uint32_t*>(frame + 8) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_swapExo2));
+    }
 }
 
 }  // extern "C"

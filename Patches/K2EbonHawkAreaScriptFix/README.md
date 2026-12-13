@@ -8,9 +8,10 @@ Supported build: Steam (Aspyr), `kotor2_steam_aspyr`. Seen under Proton on Linux
 
 A third-party Ebon Hawk mod causes this. AxConsortium's *TSL Ebon Hawk K1 Camera & Unlocked Map* (DeadlyStream file 2864) installs `Override/003ebo.are`, the Ebon Hawk area file, to change the Hawk's camera and map.
 
-Several modules name their area `003ebo`, including the Hawk itself (003EBO) and the Hawk after the Red Eclipse cutscene (012EBO). The game loads an Override file before a module's own files, so the Override area also takes over 012EBO, which then runs the Hawk's script instead of its own:
+Several modules name their area `003ebo`, including the Hawk itself (003EBO), the Hawk after the Red Eclipse cutscene (012EBO), and the Red Eclipse fight module (004EBO). The game loads an Override file before a module's own files, so the Override area also takes over 012EBO and 004EBO, which then run the Hawk's scripts instead of their own:
 
 - 012EBO runs `k_003ebo_enter` instead of `k_012_enter`. `k_012_enter` spawns the companions and starts the Ratrin conversation. Without it the Hawk is empty and the party is stuck.
+- 004EBO runs `k_ebo_user` instead of `k_004_heart` (added in 1.1.0). `k_004_heart` handles the fight module's user-defined events, including reviving the party after the fight.
 
 Without the third-party Override file, the modules use their own areas and nothing here changes.
 
@@ -19,6 +20,7 @@ Without the third-party Override file, the modules use their own areas and nothi
 One detour at `CVirtualMachine::RunScript` (Steam `0x006FD8D6`, 6 bytes after the function entry `0x006FD8D0`). It runs for every script:
 
 - When the script is `k_003ebo_enter` in module `012ebo`, it runs `k_012_enter` instead.
+- When the script is `k_ebo_user` in module `004ebo`, it runs `k_004_heart` instead (1.1.0).
 
 The hook writes the replacement name into the script argument at `[EBP+8]`, which `RunScript` reads next. All other scripts pass through unchanged. 003EBO is never changed, so the Hawk keeps its Override area and the camera and map changes still apply.
 
