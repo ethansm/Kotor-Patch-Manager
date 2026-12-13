@@ -70,6 +70,10 @@ struct ParsedView {
         if (numCols > 0 && numRows > (SIZE_MAX / 2) / numCols) {
             return false;
         }
+        // Each row label needs at least 1 byte (its tab terminator): a row count
+        // larger than the whole buffer is malformed. Reject before reserve() so a
+        // hostile/corrupt 2DA cannot force a huge allocation (bad_alloc in a hook).
+        if (numRows > len) return false;
 
         // Row labels: numRows tab-separated strings (no trailing terminator)
         rowLabels.reserve(numRows);
