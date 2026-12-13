@@ -100,9 +100,9 @@ struct ModalRowDef {
 };
 
 constexpr ModalRowDef kModalRows[MR_COUNT] = {
-    {1, "Attacks", "Entries in the first group (feats and attacks) of the demo target, 0 to 16.", 0, 16, 1, 4, false, nullptr, 0},
-    {1, "Force powers", "Entries in the force power group of the demo target, 0 to 16. 0 hides that group's pill.", 0, 16, 1, 3, false, nullptr, 0},
-    {1, "Items", "Entries in the item group of the demo target, 0 to 16. Items are listed by stack size.", 0, 16, 1, 2, false, nullptr, 0},
+    {1, "Attacks", "Entries in the first group (feats and attacks) of the demo target, 0 to 32.", 0, 32, 1, 4, false, nullptr, 0},
+    {1, "Force powers", "Entries in the force power group of the demo target, 0 to 32. 0 hides that group's pill.", 0, 32, 1, 3, false, nullptr, 0},
+    {1, "Items", "Entries in the item group of the demo target, 0 to 32. Items are listed by stack size.", 0, 32, 1, 2, false, nullptr, 0},
     {1, "Unusable", "Dim none, some (every second one) or all entries, as when the party cannot act.", 0, 2, 1, 0, true, kUnusableChoices, 3},
     {1, "Screen", "Screen size the preview pretends to be, to check ultrawide and small screens.", 0, chprev::kNumScreens - 1, 1, 1, true, kScreenChoices, chprev::kNumScreens},
     {0, "Reset demo", "Back to the starting demo target (4 attacks, 3 force powers, 2 items, none unusable, 1920x1080).", 0, 1, 1, 0, false, nullptr, 0},
@@ -138,7 +138,7 @@ inline ModalGeom modalGeom(int cx, int cy, int cw, int chh, int rows) {
 // The demo field a modal row edits. MR_RESET and out-of-range rows are not fields (value ignored).
 inline void demoApply(chprev::Demo& d, int row, int value) {
     switch (row) {
-        case MR_ATTACKS: case MR_POWERS: case MR_ITEMS: d.count[row] = chprev::clampi(value, 0, 16); break;
+        case MR_ATTACKS: case MR_POWERS: case MR_ITEMS: d.count[row] = chprev::clampi(value, 0, ch::kMaxGroup); break;
         case MR_UNUSABLE: d.unusable = chprev::clampi(value, 0, 2); break;
         case MR_SCREEN: d.screen = chprev::clampi(value, 0, chprev::kNumScreens - 1); break;
         default: break;

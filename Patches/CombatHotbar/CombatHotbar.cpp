@@ -1,4 +1,4 @@
-// Combat Action Hotbar (Mod 31, 0.12.1-dev: probe + CH2 invoke keys + CH3b arrow hide + CH4c own buttons replacing the vanilla target boxes + CH4d per-group pill containers + CH4e content-sized pills + CH5 profile pin/hide/sort + CH7a rich tooltips + CH7b count badges; consumer of hud-host)
+// Combat Action Hotbar (Mod 31, 0.13.0-dev: probe + CH2 invoke keys + CH3b arrow hide + CH4c own buttons replacing the vanilla target boxes + CH4d per-group pill containers + CH4e content-sized pills + CH5 profile pin/hide/sort + CH7a rich tooltips + CH7b count badges + CH7c per-section scrolling; consumer of hud-host)
 // Diagnostic probe for CSWGuiTargetActionMenu (hud + 0xCC).
 // Safely reads and logs target action groups when an enemy is targeted.
 // 0.2.0: no own hook any more. hud-host owns the PopulateMenus hook (0x00743540) and calls onTargetMenu through k2.hud@1
@@ -42,6 +42,7 @@
 #include "../Common/SafeRead.h"
 #include "../Common/CombatTraceRead.h"
 #include "../Common/HudHost.h"
+#include "../Common/GuiInput.h"
 #include "../Common/GameAddr.h"
 #include "../Common/GuiKit.h"
 #include "../Common/GuiTip.h"
@@ -129,7 +130,18 @@ struct Config {
     int tipDetail = 2;                         // CH7a [Tips] Detail 0 = name only, 1 = + kind line, 2 = + description / "Not usable right now"
     bool badges = true;                        // CH7b [Badges] Count 0/1: stack-count number bottom-right of each item icon
     int badgeMin = 2;                          // CH7b [Badges] MinCount 1..99: smallest stack that gets a number
+    bool scrollOn = true;                      // CH7c [Scroll] Enabled 0/1: wheel over an overflowing pill + "+N" clicks scroll that category
+    int scrollStep = 0;                        // CH7c [Scroll] Step 0..8: entries per scroll step, 0 = one row (the pill's column count)
 } g_cfg;
+
+// CH7c wheel state shared with the gui-input window-thread callback (Interlocked writes; the callback only reads the pill rects and the mask).
+volatile LONG g_scrollOn = 1;                  // = g_cfg.scrollOn
+volatile LONG g_wheelAcc[ch::kNumCats] = {};   // wheel delta not yet applied, per category (drained each POST)
+volatile LONG g_pillPub[ch::kNumCats][4] = {}; // last drawn pill rects in engine px (w = 0: no pill)
+volatile LONG g_pubSize[2] = {};               // engine screen size the rects were laid out in
+volatile LONG g_pillScrollable = 0;            // bit g: category g overflows its window
+volatile LONG g_pubTick = 0;                   // GetTickCount of the last publish (stale > 250 ms -> the wheel passes through)
+k2input::Client g_input;
 
 // CH6: high-volume and probe log lines only when [General] Verbose=1. Lines the log analyzers parse (profile:, config: reloaded, pills: visible=, click g=) and warnings stay on KP_LOGV.
 #define CH_VLOG(ch, lvl, ...) do { if (g_cfg.verbose) KP_LOGV(ch, lvl, __VA_ARGS__); } while (0)
@@ -169,15 +181,18 @@ void loadIni() {
     g_cfg.tipDetail = clampInt(GetPrivateProfileIntA("Tips", "Detail", 2, IniPath), 0, 2);
     g_cfg.badges = GetPrivateProfileIntA("Badges", "Count", 1, IniPath) != 0;
     g_cfg.badgeMin = clampInt(GetPrivateProfileIntA("Badges", "MinCount", 2, IniPath), 1, 99);
-    KP_LOGV(chMain, KPLOG_INFO, "config: invoke=%d mod=%d keys=[%02x,%02x,%02x,%02x] keepSelection=%d arrowsHide=%d buttons=%d replace=%d cols=%d maxRows=%d btnPx=%d pad=%d groupGap=%d inset=%d clickSound=%d capPad=%d sidePad=%d hideEmpty=%d colsTotal=%d tipDetail=%d badges=%d badgeMin=%d",
+    g_cfg.scrollOn = GetPrivateProfileIntA("Scroll", "Enabled", 1, IniPath) != 0;
+    g_cfg.scrollStep = clampInt(GetPrivateProfileIntA("Scroll", "Step", 0, IniPath), 0, 8);
+    InterlockedExchange(&g_scrollOn, g_cfg.scrollOn ? 1 : 0);
+    KP_LOGV(chMain, KPLOG_INFO, "config: invoke=%d mod=%d keys=[%02x,%02x,%02x,%02x] keepSelection=%d arrowsHide=%d buttons=%d replace=%d cols=%d maxRows=%d btnPx=%d pad=%d groupGap=%d inset=%d clickSound=%d capPad=%d sidePad=%d hideEmpty=%d colsTotal=%d tipDetail=%d badges=%d badgeMin=%d scroll=%d step=%d",
             (int)g_cfg.invokeEnabled, g_cfg.mod, g_cfg.keys[0], g_cfg.keys[1], g_cfg.keys[2], g_cfg.keys[3], (int)g_cfg.keepSelection, (int)g_cfg.hideArrows,
-            (int)g_cfg.btnEnabled, (int)g_cfg.replace, g_cfg.cols, g_cfg.maxRows, g_cfg.btnPx, g_cfg.pad, g_cfg.groupGap, g_cfg.inset, g_cfg.clickSound, g_cfg.capPad, g_cfg.sidePad, g_cfg.hideEmpty, g_cfg.colsTotal, g_cfg.tipDetail, (int)g_cfg.badges, g_cfg.badgeMin);
+            (int)g_cfg.btnEnabled, (int)g_cfg.replace, g_cfg.cols, g_cfg.maxRows, g_cfg.btnPx, g_cfg.pad, g_cfg.groupGap, g_cfg.inset, g_cfg.clickSound, g_cfg.capPad, g_cfg.sidePad, g_cfg.hideEmpty, g_cfg.colsTotal, g_cfg.tipDetail, (int)g_cfg.badges, g_cfg.badgeMin, (int)g_cfg.scrollOn, g_cfg.scrollStep);
 }
 
 ch::Profile g_prof;
 ch::Category3Profile g_prof3;
 filewatch::ReloadPoll g_iniPoll;
-static char g_names[2][16][64];                    // CH5 entry names for engine groups 0..1 (engine order)
+static char g_names[2][ch::kMaxGroup][64];                    // CH5 entry names for engine groups 0..1 (engine order)
 static char g_rawItemNames[ch::kMaxRawItems][64]; // entry names for engine group 2 (scanned up to 32 before Cat 2/3 split)
 static uint32_t g_nameSig[3];
 static bool g_nameValid[3];
@@ -245,10 +260,10 @@ int readRawEntries(uintptr_t menu, int g, ch::EntryView* out, int maxEntries, ui
     return n;
 }
 
-// Snapshot of group g (count clamped to 16, entries read until the first unreadable one). *baseOut = the entry array base (0 = none).
+// Snapshot of group g (count clamped to ch::kMaxGroup, entries read until the first unreadable one). *baseOut = the entry array base (0 = none).
 void readGroup(uintptr_t menu, int g, ch::GroupView* gv, uintptr_t* baseOut) {
     memset(gv, 0, sizeof(*gv));
-    gv->count = readRawEntries(menu, g, gv->e, 16, baseOut);
+    gv->count = readRawEntries(menu, g, gv->e, ch::kMaxGroup, baseOut);
 }
 
 // Returns true when the engine invoke ran. Select entry ev of group g for target type `type` (selection slot menu+0x24+type*12+g*4 := key), call the engine invoke wrapper, restore the slot.
@@ -335,7 +350,13 @@ struct Txt {
     ch::Rect rect = { 0, 0, 0, 0 };
     bool rectSet = false;
 };
-bool g_badgeDead = false;         // CH7b: the template label has no text object; badges off for the session (never retried)
+// CH7c per-section scrolling: one window offset per display category, and the "+N" indicators in each pill's top [0] / bottom [1] cap.
+ch::ScrollState g_scroll{};
+int g_wheelRem[ch::kNumCats] = {};           // wheel delta below one notch, carried to the next frame
+Txt g_more[ch::kNumCats][2];
+int g_moreN[ch::kNumCats][2] = {};           // last "+N" count drawn (change-only log), 0 = hidden
+int g_scrollLogOff[ch::kNumCats] = { -1, -1, -1, -1 }, g_scrollLogN[ch::kNumCats] = { -1, -1, -1, -1 }, g_scrollLogs = 0;
+bool g_textDead = false;          // CH7b: the template label has no text object; badges and CH7c "+N" indicators off for the session (never retried)
 
 struct Btn {
     Wid bg, icon;
@@ -438,24 +459,25 @@ void txtHide(Txt& t) {
     guikit::setVisible(t.c, false); guikit::setClickable(t.c, false);
     t.vis = 0;
 }
+void hideMore() { for (auto& pr : g_more) for (Txt& t : pr) txtHide(t); memset(g_moreN, 0, sizeof g_moreN); }
 uint32_t txtHash(const char* t) {   // FNV-1a, never 0 (0 = "no text set yet")
     uint32_t h = 2166136261u;
     for (; *t; ++t) { h ^= static_cast<unsigned char>(*t); h *= 16777619u; }
     return h ? h : 1u;
 }
 // CH7b lblDrawText pattern (quick_loot): style once, colour / text / rect / visibility change-only. A failed first style or text write means the
-// LBL_QUEUE1 clone has no text object: one WARN, g_badgeDead, label hidden, never retried.
-bool txtDraw(Txt& t, const char* text, const ch::Rect& r, const float* col) {
-    if (!t.c || g_badgeDead) return false;
+// LBL_QUEUE1 clone has no text object: one WARN, g_textDead, label hidden, never retried. align: 36 = right|bottom (badge), 18 = centred (CH7c "+N").
+bool txtDraw(Txt& t, const char* text, const ch::Rect& r, const float* col, int align) {
+    if (!t.c || g_textDead) return false;
     if (!t.styled) {
         if (!guikit::setFont(t.c, "dialogfont10x10") || !guikit::setText(t.c, text)) {
-            g_badgeDead = true;
-            KP_LOGV(chMain, KPLOG_WARN, "badge: text object missing on LBL_QUEUE1, badges off");
+            g_textDead = true;
+            KP_LOGV(chMain, KPLOG_WARN, "text object missing on LBL_QUEUE1, badges/indicators off");
             txtHide(t);
             return false;
         }
         t.textHash = txtHash(text);
-        guikit::setAlign(t.c, 36);          // right | bottom (action hotbar LBL_HOTBARQTY)
+        guikit::setAlign(t.c, align);       // 36 = right | bottom (action hotbar LBL_HOTBARQTY), 18 = centred
         guikit::setFill(t.c, nullptr);      // no template image behind the number
         t.styled = true;
     }
@@ -493,6 +515,9 @@ struct ProjGuard {
 void KPATCH_CALL onHudBuild(const K2HudContext* ctx, void*) {
     for (Btn& b : g_btn) b = Btn();
     for (Wid& w : g_cont) w = Wid();
+    for (auto& pr : g_more) for (Txt& t : pr) t = Txt();
+    memset(g_moreN, 0, sizeof g_moreN);
+    InterlockedExchange(&g_pillScrollable, 0);
     visReset();
     for (int g = 0; g < ch::kNumCats; ++g) { g_contState[g] = -1; for (int k = 0; k < 4; ++k) g_contLog[g][k] = 0.f; }
     memset(g_lastCont, 0, sizeof(g_lastCont));
@@ -517,6 +542,19 @@ void KPATCH_CALL onHudBuild(const K2HudContext* ctx, void*) {
         ++nCont;
     }
     KP_LOGV(chMain, nCont == ch::kNumCats ? KPLOG_INFO : KPLOG_WARN, "BUILD: containers=%d/%d", nCont, ch::kNumCats);
+    int nMore = 0;
+    for (int g = 0; g < ch::kNumCats; ++g)   // CH7c "+N" indicators: after the pills (draw on them), before the buttons; a failure only loses that indicator
+        for (int d = 0; d < 2; ++d) {
+            int why = guikit::CF_None; uint32_t bv = 0;
+            uintptr_t c = guikit::createLabelFromTemplate(panel, "LBL_QUEUE1", &why, &bv);
+            if (!c) continue;
+            guikit::setVisible(c, false);
+            guikit::setClickable(c, false);
+            if (!guikit::appendToPanel(panel, c)) continue;   // left hidden + click-through
+            g_more[g][d].c = c; g_more[g][d].vis = 0;
+            ++nMore;
+        }
+    KP_LOGV(chMain, nMore == 2 * ch::kNumCats ? KPLOG_INFO : KPLOG_WARN, "BUILD: more=%d/%d", nMore, 2 * ch::kNumCats);
     for (int i = 0; i < total && i < MaxBtn; ++i) {
         uintptr_t cs[3] = { 0, 0, 0 };
         bool okSlot = true;
@@ -560,6 +598,9 @@ void hideAllButtons(const char* why) {
         widHide(b.bg); widHide(b.icon); txtHide(b.qty);
         b.tipSet = false; b.tipClr = false;
     }
+    hideMore();
+    InterlockedExchange(&g_pillScrollable, 0);
+    for (int g = 0; g < ch::kNumCats; ++g) InterlockedExchange(&g_pillPub[g][2], 0);
     g_haveLast = false; g_pillMask = -1; g_freeze = { false, 0, 0 }; g_frozenLog = false; g_hover = -1; g_logObj = 0; g_logType = -2;
     memset(g_lastRect, 0, sizeof(g_lastRect)); memset(g_lastCont, 0, sizeof(g_lastCont)); memset(g_lastN, 0, sizeof(g_lastN)); memset(g_lastSig, 0, sizeof(g_lastSig));
 }
@@ -626,8 +667,8 @@ void ensureTipTables() {
 std::string tipCell(const std::string& v) { return v == "****" ? std::string() : v; }
 
 // Per (category, entry index) description cache, rebuilt only when the entry key in that index changes (never a per-frame 2DA/TLK read).
-std::string g_tipDesc[ch::kNumCats][16], g_tipFp[ch::kNumCats][16];
-uint32_t g_tipDescKey[ch::kNumCats][16]; bool g_tipDescValid[ch::kNumCats][16];
+std::string g_tipDesc[ch::kNumCats][ch::kMaxGroup], g_tipFp[ch::kNumCats][ch::kMaxGroup];
+uint32_t g_tipDescKey[ch::kNumCats][ch::kMaxGroup]; bool g_tipDescValid[ch::kNumCats][ch::kMaxGroup];
 
 void tipLookup(int g, int i, uint32_t key, chtip::Kind kind, const std::string*& fp, const std::string*& desc) {
     if (!g_tipDescValid[g][i] || g_tipDescKey[g][i] != key) {
@@ -700,27 +741,44 @@ void updateButtons(const K2HudContext* ctx) {
     const int nRaw2 = readRawEntries(menu, 2, rawItems2, ch::kMaxRawItems, &base[2]);
     const int per = g_per;
     // CH5 names: re-read per engine group only when its identity signature (count + keys) changes.
-    for (int g = 0; g < 2; ++g) refreshGroupNames(g, base[g], rawGv[g].e, rawGv[g].count, 16, g_names[g]);
+    for (int g = 0; g < 2; ++g) refreshGroupNames(g, base[g], rawGv[g].e, rawGv[g].count, ch::kMaxGroup, g_names[g]);
     refreshGroupNames(2, base[2], rawItems2, nRaw2, ch::kMaxRawItems, g_rawItemNames);
 
     // Split engine group 2 (up to kMaxRawItems) into Grenades (cat 2) and Wrist-Launcher Darts/Rockets (cat 3).
     ch::GroupView gv[ch::kNumCats];
-    static char catNames[ch::kNumCats][16][64];
+    static char catNames[ch::kNumCats][ch::kMaxGroup][64];
     gv[0] = rawGv[0]; memcpy(catNames[0], g_names[0], sizeof(catNames[0]));
     gv[1] = rawGv[1]; memcpy(catNames[1], g_names[1], sizeof(catNames[1]));
     ch::splitItemEntries(rawItems2, nRaw2, g_rawItemNames, &gv[2], catNames[2], &gv[3], catNames[3]);
 
-    int ord[ch::kNumCats][16]; int nShow[ch::kNumCats];
+    int ord[ch::kNumCats][ch::kMaxGroup]; int nShow[ch::kNumCats];
     uint32_t sig[ch::kNumCats];
     int pre[ch::kNumCats];   // displayed counts = what layoutBannerPillsN (HideEmpty=1) or layoutBannerGroupsN (HideEmpty=0) will report in outN
     for (int g = 0; g < ch::kNumCats; ++g) {
-        const int maxOut = per > 16 ? 16 : per;
+        const int maxOut = ch::kMaxGroup;   // CH7c: order the whole category; the scroll window is applied below
         nShow[g] = (g == 3)
             ? ch::orderCategory3(gv[g], catNames[g], g_prof, g_prof3, ord[g], maxOut)
             : ch::orderGroup(gv[g], catNames[g], g_prof, g, ord[g], maxOut);
         if (nShow[g] < 0) nShow[g] = 0;
-        pre[g] = nShow[g];
-        sig[g] = ch::orderSig(gv[g], ord[g], nShow[g]);
+    }
+    // CH7c scroll window: drain the wheel, move/clamp the per-category offset, then show entries ord[g][off .. off+per).
+    int nAll[ch::kNumCats], offA[ch::kNumCats], stepA[ch::kNumCats], nVisCat = 0;
+    for (int g = 0; g < ch::kNumCats; ++g) { nAll[g] = nShow[g]; if (nAll[g] > 0) ++nVisCat; }
+    const int stepCols = g_cfg.hideEmpty ? ch::pillCols(g_cfg.colsTotal, nVisCat, per) : g_cfg.cols;
+    for (int g = 0; g < ch::kNumCats; ++g) {
+        stepA[g] = ch::scrollStep(g_cfg.scrollStep, stepCols);
+        const LONG acc = InterlockedExchange(&g_wheelAcc[g], 0) + g_wheelRem[g];
+        const int notches = (int)(acc / 120);
+        g_wheelRem[g] = (int)(acc % 120);
+        int off = g_cfg.scrollOn ? ch::wheelScroll(g_scroll.off[g], notches, nAll[g], per, stepA[g]) : 0;
+        off = ch::clampScroll(off, nAll[g], per, stepA[g]);
+        g_scroll.off[g] = off; offA[g] = off;
+        pre[g] = ch::windowCount(off, nAll[g], per);
+        sig[g] = ch::windowSig(ch::orderSig(gv[g], ord[g] + off, pre[g]), off);
+        if ((off != g_scrollLogOff[g] || nAll[g] != g_scrollLogN[g]) && (nAll[g] > per || g_scrollLogOff[g] > 0)) {
+            if (g_scrollLogs < 64) { ++g_scrollLogs; KP_LOGV(chTarget, KPLOG_INFO, "scroll g%d off=%d n=%d per=%d step=%d", g, off, nAll[g], per, stepA[g]); }
+        }
+        g_scrollLogOff[g] = off; g_scrollLogN[g] = nAll[g];
     }
 
     // Hover freeze: while the cursor is over last frame's pill containers (and the counts/signatures did not change) the menu origin is held, so the whole banner and
@@ -789,6 +847,18 @@ void updateButtons(const K2HudContext* ctx) {
     memcpy(g_lastRect, rects, sizeof(ch::Rect) * ch::kNumCats * per);
     memcpy(g_lastCont, cont, sizeof(cont));
     memcpy(g_lastN, outN, sizeof(outN)); memcpy(g_lastSig, sig, sizeof(sig)); g_haveLast = true;
+    {   // CH7c: publish the drawn pill rects + the overflow mask for the wheel callback (a pill not drawn by us publishes w = 0)
+        LONG sm = 0;
+        for (int g = 0; g < ch::kNumCats; ++g) {
+            const bool drawn = replace && g_cont[g].c && cont[g].w > 0 && cont[g].h > 0;
+            InterlockedExchange(&g_pillPub[g][0], drawn ? cont[g].x : 0); InterlockedExchange(&g_pillPub[g][1], drawn ? cont[g].y : 0);
+            InterlockedExchange(&g_pillPub[g][3], drawn ? cont[g].h : 0); InterlockedExchange(&g_pillPub[g][2], drawn ? cont[g].w : 0);
+            if (drawn && g_cfg.scrollOn && ch::maxScroll(nAll[g], per, stepA[g]) > 0) sm |= 1 << g;
+        }
+        InterlockedExchange(&g_pubSize[0], sw); InterlockedExchange(&g_pubSize[1], sh);
+        InterlockedExchange(&g_pillScrollable, sm);
+        InterlockedExchange(&g_pubTick, (LONG)GetTickCount());
+    }
 
     int mask = 0, firstVis = -1;
     for (int g = 0; g < ch::kNumCats; ++g) if (cont[g].w > 0 && cont[g].h > 0) { mask |= 1 << g; if (firstVis < 0) firstVis = g; }
@@ -848,7 +918,7 @@ void updateButtons(const K2HudContext* ctx) {
         if (over >= 0) {
             int hg = -1;
             const int hidx = ch::slotEntryN(over, g_cfg.cols, g_cfg.maxRows, ch::kNumCats, &hg);
-            if (hidx >= 0 && hg >= 0 && hidx < nShow[hg] && gv[hg].e[ord[hg][hidx]].usable && !reflow) playGuiSound(1);
+            if (hidx >= 0 && hg >= 0 && hidx < pre[hg] && gv[hg].e[ord[hg][offA[hg] + hidx]].usable && !reflow) playGuiSound(1);
         }
     }
 
@@ -894,7 +964,7 @@ void updateButtons(const K2HudContext* ctx) {
                 if (b.bg.vis != 0 || b.icon.vis != 0 || b.qty.vis == 1) { widHide(b.bg); widHide(b.icon); txtHide(b.qty); b.tipSet = false; b.tipClr = false; }
                 continue;
             }
-            const ch::EntryView& e = gv[g].e[ord[g][k]];
+            const ch::EntryView& e = gv[g].e[ord[g][offA[g] + k]];
             const ch::Rect& r = rects[s];
             int in = g_cfg.inset;
             if (r.w - 2 * in < 1 || r.h - 2 * in < 1) in = 0;
@@ -919,13 +989,13 @@ void updateButtons(const K2HudContext* ctx) {
             {   // CH7b stack-count badge (re-evaluated each frame, so a [Badges] hot-reload needs no extra code)
                 static const float kCream[3] = { 0.95f, 0.90f, 0.75f }, kGrey[3] = { 0.55f, 0.55f, 0.55f };
                 char qb[8];
-                const bool showQ = g_cfg.badges && !g_badgeDead && b.qty.c && ch::badgeText(e.count, g_cfg.badgeMin, qb, sizeof qb);
-                if (showQ) { ch::Rect qr; ch::badgeRect(ir, &qr); txtDraw(b.qty, qb, qr, e.usable ? kCream : kGrey); }
+                const bool showQ = g_cfg.badges && !g_textDead && b.qty.c && ch::badgeText(e.count, g_cfg.badgeMin, qb, sizeof qb);
+                if (showQ) { ch::Rect qr; ch::badgeRect(ir, &qr); txtDraw(b.qty, qb, qr, e.usable ? kCream : kGrey, 36); }
                 else txtHide(b.qty);
             }
             ++visBtn;
 
-            const int ei = ord[g][k];
+            const int ei = ord[g][offA[g] + k];
             const chtip::Kind kind = chtip::kindOf(g, e.key);
             const std::string* fp = nullptr; const std::string* desc = nullptr;
             tipLookup(g, ei, e.key, kind, fp, desc);
@@ -939,6 +1009,28 @@ void updateButtons(const K2HudContext* ctx) {
         }
     }
 
+    // CH7c "+N" indicators in the pill caps: top = entries above the window, bottom = entries below it.
+    ch::Rect moreR[ch::kNumCats][2];
+    int moreCnt[ch::kNumCats][2];
+    for (int g = 0; g < ch::kNumCats; ++g) {
+        static const float kCreamM[3] = { 0.95f, 0.90f, 0.75f };
+        const bool drawn = replace && g_cont[g].c && g_cont[g].vis == 1 && cont[g].w > 0 && cont[g].h > 0;
+        ch::Rect top = { 0, 0, 0, 0 }, bot = { 0, 0, 0, 0 };
+        if (drawn) ch::moreRects(cont[g], g_cfg.capPad, &top, &bot);
+        moreR[g][0] = top; moreR[g][1] = bot;
+        moreCnt[g][0] = offA[g];
+        moreCnt[g][1] = nAll[g] - offA[g] - pre[g];
+        for (int d = 0; d < 2; ++d) {
+            const int nm = moreCnt[g][d];
+            char mb[8];
+            bool shown = false;
+            if (nm > 0 && moreR[g][d].w > 0 && moreR[g][d].h > 0) { snprintf(mb, sizeof mb, "+%d", nm); shown = txtDraw(g_more[g][d], mb, moreR[g][d], kCreamM, 18); }
+            if (!shown) txtHide(g_more[g][d]);
+            const int logN = shown ? nm : 0;
+            if (logN != g_moreN[g][d]) { g_moreN[g][d] = logN; CH_VLOG(chTarget, KPLOG_DEBUG, "more g%d %s=%d", g, d ? "below" : "above", logN); }
+        }
+    }
+
     {
         ch::Rect u = { 0, 0, 0, 0 }; bool anyU = false;
         for (int g = 0; g < ch::kNumCats; ++g) if (cont[g].w > 0 && cont[g].h > 0) { u = anyU ? unionRect(u, cont[g]) : cont[g]; anyU = true; }
@@ -949,19 +1041,72 @@ void updateButtons(const K2HudContext* ctx) {
     else if (click && anyButtonVisible() && haveCursor && over >= 0) {
         int g = -1;
         const int idx = ch::slotEntryN(over, g_cfg.cols, g_cfg.maxRows, ch::kNumCats, &g);
-        if (idx >= 0 && g >= 0 && idx < outN[g] && idx < nShow[g] && g_btn[over].bg.vis == 1 && hud) {
-            const int src = ord[g][idx];
+        if (idx >= 0 && g >= 0 && idx < outN[g] && idx < pre[g] && g_btn[over].bg.vis == 1 && hud) {
+            const int src = ord[g][offA[g] + idx];
             const int engGroup = ch::engineGroupForCategory(g);
-            KP_LOGV(chTarget, KPLOG_INFO, "click g=%d idx=%d src=%d key=%08x", g, idx, src, (unsigned)gv[g].e[src].key);
+            KP_LOGV(chTarget, KPLOG_INFO, "click g=%d idx=%d off=%d src=%d key=%08x", g, idx, offA[g], src, (unsigned)gv[g].e[src].key);
             if (invokeEntry(hud, menu, engGroup, type, src, gv[g].e[src])) playGuiSound(g_cfg.clickSound);
         }
         else KP_LOGV(chTarget, KPLOG_INFO, "click ignored: no entry or button hidden (g=%d idx=%d vis=%d hud=%d)", g, idx, (int)g_btn[over].bg.vis, hud ? 1 : 0);
     }
+    else if (click && g_cfg.scrollOn && over < 0 && haveCursor) {
+        // CH7c: a click on a shown "+N" indicator scrolls that category one step (the pill under it already swallows the click).
+        for (int g = 0; g < ch::kNumCats; ++g)
+            for (int d = 0; d < 2; ++d) {
+                const ch::Rect& mr = moreR[g][d];
+                if (moreCnt[g][d] <= 0 || g_more[g][d].vis != 1 || mr.w <= 0 || mr.h <= 0) continue;
+                if (cx < mr.x || cx >= mr.x + mr.w || cy < mr.y || cy >= mr.y + mr.h) continue;
+                const int want = g_scroll.off[g] + (d ? stepA[g] : -stepA[g]);
+                g_scroll.off[g] = ch::clampScroll(want, nAll[g], per, stepA[g]);
+                KP_LOGV(chTarget, KPLOG_INFO, "scroll click g%d dir=%d off=%d", g, d ? 1 : -1, g_scroll.off[g]);
+                playGuiSound(1);
+                g = ch::kNumCats; break;
+            }
+    }
+}
+
+// CH7c wheel (gui-input window thread): consume a notch only when the cursor is over a pill that overflows its window and the rects are fresh.
+// Engine px: the event's engine_x/engine_y are in its screen_w x screen_h space, rescaled to the space the pills were laid out in.
+int32_t KPATCH_CALL wheelCb(const K2WheelEvent* ev, void*) {
+    if (!ev || !g_scrollOn) return 0;
+    if (GetTickCount() - (DWORD)g_pubTick > 250) return 0;
+    const LONG mask = g_pillScrollable;
+    if (!mask) return 0;
+    float x = ev->engine_x, y = ev->engine_y;
+    guikit::wheelIniScaleF(ev->engine_x, ev->engine_y, ev->screen_w, ev->screen_h, (float)g_pubSize[0], (float)g_pubSize[1], &x, &y);
+    if (g_pubSize[0] < 1 || g_pubSize[1] < 1) { x = ev->engine_x; y = ev->engine_y; }
+    for (int g = 0; g < ch::kNumCats; ++g) {
+        const int rw = (int)g_pillPub[g][2], rh = (int)g_pillPub[g][3];
+        if (rw <= 0 || rh <= 0) continue;
+        if (!guikit::rectContainsF(x, y, (int)g_pillPub[g][0], (int)g_pillPub[g][1], rw, rh)) continue;
+        if (!(mask & (1 << g))) return 0;   // over a pill that fits: the camera zooms as usual
+        InterlockedExchangeAdd(&g_wheelAcc[g], (LONG)(short)ev->delta);
+        return 1;
+    }
+    return 0;
+}
+
+// Subscribe once gui-input is up (retry every 60 frames, one WARN); afterwards game_hwnd() each frame lets the provider re-subclass a recreated window.
+void wheelEnsure() {
+    static bool subscribed = false, infoLogged = false;
+    static long frame = 0, nextTry = 0; static int fails = 0;
+    ++frame;
+    g_input.poll();
+    if (!g_input.connected) {
+        if (!infoLogged) { infoLogged = true; KP_LOGV(chMain, KPLOG_INFO, "wheel: gui-input not connected yet, wheel scrolling off until it is"); }
+        return;
+    }
+    if (subscribed) { (void)g_input.game_hwnd(); return; }
+    if (frame < nextTry) return;
+    const int32_t tok = g_input.wheel_subscribe(wheelCb, nullptr);
+    if (tok > 0) { subscribed = true; KP_LOGV(chMain, KPLOG_INFO, "wheel: subscribed token=%d (after %d failed attempts)", (int)tok, fails); }
+    else { ++fails; nextTry = frame + 60; if (fails == 1) KP_LOGV(chMain, KPLOG_WARN, "wheel: wheel_subscribe returned %d, retrying every 60 frames (wheel scrolling off until it succeeds)", (int)tok); }
 }
 
 // CH3b: clear bit1 (visible) of the 6 carousel arrow controls after the stock population; log only when the outcome changes. Then CH4c buttons.
 void KPATCH_CALL onTargetMenuPost(const K2HudContext* ctx, void*) {
     if (!ctx || !ctx->menu) return;
+    wheelEnsure();
     saferead::beginScope();
     const uintptr_t menu = static_cast<uintptr_t>(static_cast<uint32_t>(ctx->menu));
     if (g_cfg.hideArrows) {
@@ -1123,6 +1268,7 @@ unsigned g_pvFrame = 0;
 bool g_pvLogged = false;
 char g_pvCaption[48] = "";
 char g_pvBadge[chprev::kBadgeMax][8] = {};   // CH7b last text per preview badge label (change-only setText)
+char g_pvMore[3][8] = {};                    // CH7c last "+N" text per preview group (change-only setText)
 
 constexpr const char* kPvSolid = "uibit_fill_2wt";     // solid WHITE: the tint is the colour (the black 2bt fill cannot be tinted, bars drawn on it stay black)
 constexpr const char* kPvPill = "lbl_miscroll_hi";     // the live pills' art: the cream-bordered hi frame, so a red tint stays vibrant (lbl_miscroll_f has teal baked in)
@@ -1182,6 +1328,14 @@ void pvRefresh() {
                 if (j < 0 || j >= chprev::kBadgeMax || !ch::badgeText(p.count, chprev::kBadgeMinCount, qb, sizeof qb)) break;
                 g_cv.put(p.label, r, nullptr, nullptr, 1.f);
                 if (strcmp(qb, g_pvBadge[j]) != 0) { memcpy(g_pvBadge[j], qb, sizeof qb); g_cv.text(p.label, g_pvBadge[j]); }
+                break;
+            }
+            case chprev::PK_MORE: {   // CH7c: "+N" text only (no fill); font / align / colour set once at build
+                const int j = p.label - chprev::kLblMore;
+                if (j < 0 || j >= 3) break;
+                char mb[8]; snprintf(mb, sizeof mb, "+%u", (unsigned)(p.count > 999 ? 999 : p.count));
+                g_cv.put(p.label, r, nullptr, nullptr, 1.f);
+                if (strcmp(mb, g_pvMore[j]) != 0) { memcpy(g_pvMore[j], mb, sizeof mb); g_cv.text(p.label, g_pvMore[j]); }
                 break;
             }
             default: {
@@ -1286,7 +1440,7 @@ void pvBuildModal(const K2MenuUiApi* ui, uint32_t page) {
 
 // DeclHooks::onBuilt (the Options ctor window, after the rows): the preview labels, then the description split, then the modal and the gear.
 void pvOnBuilt(void*, uint32_t page, void* panel) {
-    g_pvOn = false; g_modalPage = 0; g_gearItem = -1; g_pagePanel = panel; g_pvFrame = 0; g_pvLogged = false; g_pvCaption[0] = 0; memset(g_pvBadge, 0, sizeof g_pvBadge);
+    g_pvOn = false; g_modalPage = 0; g_gearItem = -1; g_pagePanel = panel; g_pvFrame = 0; g_pvLogged = false; g_pvCaption[0] = 0; memset(g_pvBadge, 0, sizeof g_pvBadge); memset(g_pvMore, 0, sizeof g_pvMore);
     for (int i = 0; i < g_nPvImgs; ++i) if (!g_pvImgs[i].img) g_pvImgs[i].tries = 0;   // unresolved icons get a fresh 20 tries per Options open
     if (!g_mcMenu.hasModal() || !g_mcMenu.hasDescSplit()) { KP_LOGV(chMain, KPLOG_INFO, "PREVIEW skipped: provider has no modal / gear / description split (older mod-config); the four rows work as before"); return; }
     const K2MenuUiApi* ui = g_mcMenu.p;
@@ -1295,6 +1449,10 @@ void pvOnBuilt(void*, uint32_t page, void* panel) {
     for (int j = 0; j < chprev::kBadgeMax; ++j) {   // CH7b badges: right | bottom, small font, cream (failures only lose the badge look)
         const uintptr_t c = g_cv.w[chprev::kLblBadge + j].c;
         guikit::setFont(c, "dialogfont10x10"); guikit::setAlign(c, 36); guikit::setTextColor(c, 0.95f, 0.90f, 0.75f);
+    }
+    for (int j = 0; j < 3; ++j) {   // CH7c "+N": centred, small font, cream
+        const uintptr_t c = g_cv.w[chprev::kLblMore + j].c;
+        guikit::setFont(c, "dialogfont10x10"); guikit::setAlign(c, 18); guikit::setTextColor(c, 0.95f, 0.90f, 0.75f);
     }
     if (!ui->SetDescSplit(page, chpage::kPreviewPermille)) { KP_LOGV(chMain, KPLOG_WARN, "PREVIEW skipped: SetDescSplit(%u, %d) refused (listed labels stay hidden)", page, chpage::kPreviewPermille); return; }
     pvBuildModal(ui, page);
@@ -1365,6 +1523,8 @@ __declspec(dllexport) void __cdecl KPatchInit(const KPatchApi* api) {
     g_hud.add(K2HUD_TARGET_MENU_POST, 100, onTargetMenuPost);
     g_hud.add(K2HUD_BUILD, 300, onHudBuild);
     g_hud.connect();
+    g_input.init(api, "combat-hotbar");   // CH7c wheel over the pills (k2.guiinput@1, optional: without it the wheel is never consumed)
+    g_input.connect();
 }
 
 } // extern "C"

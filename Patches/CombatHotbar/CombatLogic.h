@@ -14,9 +14,10 @@ constexpr int kDefaultCapPad = 16;     // was 10/6 (top/bottom cap padding)
 
 
 struct EntryView { uint32_t key; bool usable; uint32_t owner; char icon[17]; uint32_t count; };   // count = stack size, 0 = not a stack
-struct GroupView { int count; EntryView e[16]; };
+constexpr int kMaxGroup = 32;   // per-category entry cap (CH7c: was 16; the live window shows Cols*MaxRows of them)
+struct GroupView { int count; EntryView e[kMaxGroup]; };
 
-inline int clampCount(int c) { return c < 0 ? 0 : (c > 16 ? 16 : c); }
+inline int clampCount(int c) { return c < 0 ? 0 : (c > kMaxGroup ? kMaxGroup : c); }
 
 // Alpha for a group pill or button: the vanilla alpha when the read succeeded and is in 0.05..1.0, else the 0.95 default (WI-81).
 // Positive range test, so NaN also takes the default.
@@ -471,11 +472,11 @@ inline int orderGroup(const GroupView& g, const char names[][64], const Profile&
         for (int j = 0; j < n; ++j) if (names[j][0] && detail::eqNoCase(names[j], tok)) return false;
         return true;
     };
-    bool hidden[16] = {}, placed[16] = {};
+    bool hidden[kMaxGroup] = {}, placed[kMaxGroup] = {};
     for (int i = 0; i < n; ++i)
         for (int t = 0; t < p.nHide[gi] && !hidden[i]; ++t)
             hidden[i] = hits(i, p.hide[gi][t]);
-    int seq[16]; int ns = 0;
+    int seq[kMaxGroup]; int ns = 0;
     for (int t = 0; t < p.nPin[gi]; ++t)
         for (int i = 0; i < n; ++i)
             if (!hidden[i] && !placed[i] && hits(i, p.pin[gi][t])) { placed[i] = true; seq[ns++] = i; break; }
@@ -499,7 +500,7 @@ inline uint32_t orderSig(const GroupView& g, const int* ord, int n) {
     auto mix = [&h](uint32_t v) { for (int s = 0; s < 32; s += 8) { h ^= (v >> s) & 0xFFu; h *= 16777619u; } };
     mix((uint32_t)n);
     if (!ord) return h;
-    for (int i = 0; i < n; ++i) mix((ord[i] >= 0 && ord[i] < 16) ? g.e[ord[i]].key : 0u);
+    for (int i = 0; i < n; ++i) mix((ord[i] >= 0 && ord[i] < kMaxGroup) ? g.e[ord[i]].key : 0u);
     return h;
 }
 
@@ -579,26 +580,26 @@ inline uint32_t orderSigEntries(const EntryView* entries, int n) {
 }
 
 // Partition up to kMaxRawItems entries from engine group 2 (rawEntries, rawCount, rawNames) into Grenades (outGrenades, greNames)
-// and Wrist Launcher Darts/Rockets (outRockets, rocNames), each individually capped at 16 entries.
+// and Wrist Launcher Darts/Rockets (outRockets, rocNames), each individually capped at kMaxGroup entries.
 inline void splitItemEntries(const EntryView* rawEntries, int rawCount, const char rawNames[][64],
                              GroupView* outGrenades, char greNames[][64],
                              GroupView* outRockets, char rocNames[][64]) {
     if (outGrenades) memset(outGrenades, 0, sizeof(*outGrenades));
-    if (greNames) memset(greNames, 0, 16 * 64);
+    if (greNames) memset(greNames, 0, kMaxGroup * 64);
     if (outRockets) memset(outRockets, 0, sizeof(*outRockets));
-    if (rocNames) memset(rocNames, 0, 16 * 64);
+    if (rocNames) memset(rocNames, 0, kMaxGroup * 64);
     if (!rawEntries || rawCount <= 0) return;
     const int n = rawCount > kMaxRawItems ? kMaxRawItems : rawCount;
     for (int i = 0; i < n; ++i) {
         const char* nm = rawNames ? rawNames[i] : nullptr;
         if (isRocketEntry(rawEntries[i].icon, nm)) {
-            if (outRockets && outRockets->count < 16) {
+            if (outRockets && outRockets->count < kMaxGroup) {
                 const int d = outRockets->count++;
                 outRockets->e[d] = rawEntries[i];
                 if (rocNames && nm) { strncpy(rocNames[d], nm, 63); rocNames[d][63] = '\0'; }
             }
         } else {
-            if (outGrenades && outGrenades->count < 16) {
+            if (outGrenades && outGrenades->count < kMaxGroup) {
                 const int d = outGrenades->count++;
                 outGrenades->e[d] = rawEntries[i];
                 if (greNames && nm) { strncpy(greNames[d], nm, 63); greNames[d][63] = '\0'; }
@@ -731,6 +732,65 @@ inline void badgeRect(const Rect& ir, Rect* out) {
     const int h = (ir.h / 3 > 12) ? ir.h / 3 : 12;
     const int w = (ir.w - 2 >= 1) ? ir.w - 2 : 1;
     *out = { ir.x, ir.y + ir.h - h, w, h };
+}
+
+// ---- CH7c per-section scrolling (pure window model; the DLL keeps one offset per display category) ----
+// A category of n ordered entries shows a window of `per` (= Cols*MaxRows) entries starting at offset `off`. The offset moves in steps of `step`
+// entries (one row = the pill's column count by default), so the window always starts on a row boundary.
+struct ScrollState { int off[kNumCats]; };
+
+// Largest valid offset: 0 when everything fits (n <= per) or per <= 0; else (n - per) rounded UP to a whole step (the last page may be partial).
+inline int maxScroll(int n, int per, int step) {
+    if (per <= 0 || n <= per) return 0;
+    if (step < 1) step = 1;
+    return ((n - per + step - 1) / step) * step;
+}
+
+// off clamped to 0..maxScroll and snapped down to a multiple of step (a list that shrank keeps the nearest valid row).
+inline int clampScroll(int off, int n, int per, int step) {
+    if (step < 1) step = 1;
+    const int m = maxScroll(n, per, step);
+    if (off > m) off = m;
+    if (off < 0) off = 0;
+    return off - off % step;
+}
+
+// Wheel: positive notches (wheel away from the user) scroll up = smaller offset, one step per notch.
+inline int wheelScroll(int off, int notches, int n, int per, int step) {
+    if (step < 1) step = 1;
+    long long v = (long long)off - (long long)notches * (long long)step;
+    if (v > 1000000) v = 1000000;
+    if (v < -1000000) v = -1000000;
+    return clampScroll((int)v, n, per, step);
+}
+
+// Entries shown by a window at off: max(0, min(per, n - off)).
+inline int windowCount(int off, int n, int per) {
+    if (per <= 0) return 0;
+    const int left = n - off;
+    if (left <= 0) return 0;
+    return left < per ? left : per;
+}
+
+// The "+N" indicator rects in a pill's caps: top = the top capPad strip, bottom = the bottom one. capPad <= 0 or an empty pill -> zero rects;
+// capPad is clamped to half the pill height so the two never overlap. Either pointer may be null.
+inline void moreRects(const Rect& cont, int capPad, Rect* top, Rect* bottom) {
+    Rect t = { 0, 0, 0, 0 }, b = { 0, 0, 0, 0 };
+    if (capPad > 0 && cont.w > 0 && cont.h > 0) {
+        const int c = capPad < cont.h / 2 ? capPad : cont.h / 2;
+        if (c > 0) { t = { cont.x, cont.y, cont.w, c }; b = { cont.x, cont.y + cont.h - c, cont.w, c }; }
+    }
+    if (top) *top = t;
+    if (bottom) *bottom = b;
+}
+
+// Order signature of the shown window mixed with its offset, so scrolling counts as a reflow (hover sound and click ignored that frame).
+inline uint32_t windowSig(uint32_t orderSig, int off) { return orderSig ^ ((uint32_t)(off + 1) * 2654435761u); }
+
+// Scroll step in entries: [Scroll] Step 1..8 as given, else (0 = auto, or out of range) one row = the pill's column count (at least 1).
+inline int scrollStep(int cfgStep, int pillColsOrCols) {
+    if (cfgStep >= 1 && cfgStep <= 8) return cfgStep;
+    return pillColsOrCols > 1 ? pillColsOrCols : 1;
 }
 
 }  // namespace ch

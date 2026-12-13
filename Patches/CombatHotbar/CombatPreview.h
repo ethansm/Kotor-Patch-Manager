@@ -21,7 +21,7 @@ constexpr int kBannerUnits[4] = {760, 40, 400, 20}, kBoxesUnits[4] = {760, 64, 4
 
 enum Unusable { UNUSABLE_NONE = 0, UNUSABLE_SOME = 1, UNUSABLE_ALL = 2 };
 
-// What the gear modal edits (memory-only). count[g] 0..16 = entries in group g (0 attacks, 1 force powers, 2 items).
+// What the gear modal edits (memory-only). count[g] 0..ch::kMaxGroup (32) = entries in group g (0 attacks, 1 force powers, 2 items).
 struct Demo {
     int count[3] = {4, 3, 2};
     int unusable = UNUSABLE_NONE;
@@ -43,6 +43,8 @@ struct Model {
     int btnPx = 0;                   // the value passed to the layout (auto resolved)
     ch::Rect rects[kMaxBtn];         // group g's k-th button at rects[g*per + k]
     int outN[3] = {0, 0, 0};
+    int total[3] = {0, 0, 0};        // CH7c entries per group after ordering (> outN: the rest are below the first scroll window)
+    int capPad = 0;                  // the pill cap height the layout used (the "+N" indicator strip)
     ch::Rect cont[3];                // pill / column container per group (zero for a hidden group)
     bool usable[kMaxBtn];            // same indexing as rects
     uint32_t key[kMaxBtn];           // fake entry key (g*100 + original index), for stable per-slot icon picks
@@ -52,7 +54,8 @@ struct Model {
 };
 
 // CH7b demo item stack sizes by entry index (the "1"s show MinCount hiding a badge; 12 shows a two-digit badge).
-constexpr uint32_t kDemoItemCounts[16] = {3, 1, 12, 2, 5, 1, 8, 4, 1, 6, 2, 9, 1, 3, 7, 1};
+constexpr uint32_t kDemoItemCounts[32] = {3, 1, 12, 2, 5, 1, 8, 4, 1, 6, 2, 9, 1, 3, 7, 1,
+                                          2, 5, 1, 4, 3, 1, 6, 2, 1, 8, 3, 1, 2, 4, 1, 5};
 
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 inline int scaled(int u, int sh) { return (u * sh + 540) / 1080; }
@@ -79,20 +82,22 @@ inline Model build(const Demo& demo, const Settings& s) {
     m.btnPx = s.btnPx > 0 ? s.btnPx : scaled(kBoxW, m.sh) / 2;
 
     // Fake group views -> the live ordering (default profile: items by stack count, descending) -> displayed counts.
-    ch::GroupView gv[3]; char names[3][16][64]; ch::Profile prof; ch::defaultProfile(prof);
-    int ord[3][16]; int pre[3];
+    ch::GroupView gv[3]; char names[3][ch::kMaxGroup][64]; ch::Profile prof; ch::defaultProfile(prof);
+    int ord[3][ch::kMaxGroup]; int pre[3];
     for (int g = 0; g < 3; ++g) {
         memset(&gv[g], 0, sizeof gv[g]); memset(names[g], 0, sizeof names[g]);
         gv[g].count = ch::clampCount(demo.count[g]);
         for (int i = 0; i < gv[g].count; ++i) {
             ch::EntryView& e = gv[g].e[i];
             e.key = static_cast<uint32_t>(g * 100 + i); e.owner = 1; e.usable = !entryUnusable(demo.unusable, i);
-            e.count = g == 2 ? kDemoItemCounts[i & 15] : 0;
+            e.count = g == 2 ? kDemoItemCounts[i & 31] : 0;
             snprintf(names[g][i], 64, "Demo %d-%d", g, i);
         }
-        pre[g] = ch::orderGroup(gv[g], names[g], prof, g, ord[g], m.per > 16 ? 16 : m.per);
-        if (pre[g] < 0) pre[g] = 0;
+        const int nOrd = ch::orderGroup(gv[g], names[g], prof, g, ord[g], ch::kMaxGroup);   // the whole category, as the live HUD
+        m.total[g] = nOrd < 0 ? 0 : nOrd;
+        pre[g] = ch::windowCount(0, m.total[g], m.per);   // CH7c: the first scroll window
     }
+    m.capPad = s.capPad;
     if (s.hideEmpty) ch::layoutBannerPills(m.banner, m.boxesUnion, pre, m.per, s.colsTotal, m.btnPx, s.pad, s.groupGap, s.capPad, s.sidePad, m.sw, m.sh, m.rects, m.outN, m.cont);
     else ch::layoutBannerGroups(m.banner, m.boxesUnion, pre, cols, maxRows, m.btnPx, s.pad, s.groupGap, s.capPad, s.sidePad, m.sw, m.sh, m.rects, m.outN, m.cont);
     for (int g = 0; g < 3; ++g)
@@ -108,14 +113,16 @@ inline Model build(const Demo& demo, const Settings& s) {
 // Each Prim is one label of the preview canvas (PreviewCanvas.h) in virtual-screen units. The label index is fixed per thing (so the z-order is stable):
 // screen backdrop 0, name bar 1, health bar 2, pill of group g at 3+g, button k of group g at 6 + g*16 + k. One label per button (the entry icon; the
 // live HUD adds a frame label under it, which the page's 80-item cap cannot afford). Entries are capped at 16 per group by the live ordering anyway.
-// CH7b: up to kBadgeMax stack-count badges (text labels at 55+j, after the caption so they draw on top). The live HUD's grey unusable frame is not
+// CH7b: up to kBadgeMax stack-count badges (text labels at 55+j, after the caption so they draw on top). CH7c: one "+N" per group (labels 59+g) in the
+// pill's bottom cap when the group has more entries than its first window (the preview never scrolls, so no top indicator). The live HUD's grey unusable frame is not
 // drawn here (no frame label per preview button); the icon alpha kUnusableAlpha already shows unusable.
-enum PrimKind { PK_SCREEN = 0, PK_NAME, PK_HEALTH, PK_PILL, PK_BUTTON, PK_BADGE };
+enum PrimKind { PK_SCREEN = 0, PK_NAME, PK_HEALTH, PK_PILL, PK_BUTTON, PK_BADGE, PK_MORE };
 constexpr int kLblScreen = 0, kLblName = 1, kLblHealth = 2, kLblPill = 3, kLblBtn = 6, kDrawPerGroup = 16;
 constexpr int kLblCaption = kLblBtn + 3 * kDrawPerGroup;   // 54: a text caption under everything else's feet, put by the glue in pane px (not a Prim)
 constexpr int kBadgeMax = 4;                               // CH7b: the page caps its label pool (~80 items)
 constexpr int kLblBadge = kLblCaption + 1;                 // 55
-constexpr int kPoolSize = kLblBadge + kBadgeMax;           // 59 labels
+constexpr int kLblMore = kLblBadge + kBadgeMax;            // 59: CH7c "+N" of group g at 59+g
+constexpr int kPoolSize = kLblMore + 3;                    // 62 labels
 constexpr int kBadgeMinCount = 2;                          // = [Badges] MinCount default
 
 // The part of the virtual screen the preview shows: the top-centre area where the target menu lives, 760 x 420 units of a 1080p screen (scaled by
@@ -156,6 +163,14 @@ inline int buildPrims(const Model& m, Prim* out, int cap) {
         const int before = n;
         add(kLblBadge + nb, PK_BADGE, br, 2, k, 1.f);
         if (n > before) { out[n - 1].count = m.count[idx]; ++nb; }
+    }
+    for (int g = 0; g < 3; ++g) {   // CH7c "+N": entries below the first window, in the pill's bottom cap (zero rect = no room = no indicator)
+        const int below = m.total[g] - m.outN[g];
+        if (below <= 0) continue;
+        ch::Rect bot; ch::moreRects(m.cont[g], m.capPad, nullptr, &bot);
+        const int before = n;
+        add(kLblMore + g, PK_MORE, bot, g, -1, 1.f);
+        if (n > before) out[n - 1].count = static_cast<uint32_t>(below);
     }
     return n;
 }
