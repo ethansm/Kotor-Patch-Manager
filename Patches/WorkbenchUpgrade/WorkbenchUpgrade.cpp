@@ -38,7 +38,7 @@ namespace {
 
 using saferead::readAt;
 
-constexpr const char* kVersion = "0.1.0-dev";
+constexpr const char* kVersion = "0.2.0-dev";
 constexpr const char* kLogName = "workbench_upgrade_log.txt";
 constexpr int kMaxLogLines = 3000;
 constexpr int kListCap = 12;     // panels listed per manager list
@@ -117,6 +117,17 @@ uintptr_t g_hubLaidOut = 0;
 uintptr_t g_pendingUpgradePanel = 0;
 uintptr_t g_activeCreatePanel = 0;
 uintptr_t g_activeUpgradePanel = 0;
+// CC1 Create-screen equipped box (labels live on the Create panel; see the CC1 section)
+struct CcBox {
+    uintptr_t panel;
+    uintptr_t lbl[wbu::kCcRows];
+    int idx[wbu::kCcRows];
+    int n;
+    int lb[4];          // LB_DESCRIPTION rect (px) before our shrink
+    bool haveLb, shown;
+    uintptr_t lastItem;
+};
+CcBox g_cc = {};
 
 KP_CHANNEL(chMain, "main");
 const bool g_fallbackSet = (KpLog_SetFallbackFile(kLogName), KpLog_SetFallbackLevel(KPLOG_INFO), true);
@@ -497,6 +508,7 @@ void handleSwitchClick(wbu::ScreenState fromState, uintptr_t fromPanel) {
         snapSel("switch-before-pop", g_hub);
         popModalPanel(fromPanel);
         g_activeCreatePanel = 0;
+        g_cc = {};   // panel is closing: forget the CC labels without touching them
         *(uint32_t*)(g_hub + kHubPartyMember) = preservedPartyIdx;
         snapSel("switch-after-pop", g_hub);
         // Mimic the dialog's Upgrade option: show the hub's own "Select Upgrade Item" screen with nothing selected.
@@ -985,6 +997,252 @@ void writeWorkingItemModelVar(uintptr_t wb, uint8_t modelVar, uintptr_t expected
     callUpdate3DView(wb);
 }
 
+// ---- CC1: Create-screen "what is equipped" box (doc 55 sec 9; recon .claude/research/wbu_create_compare/RECON.md) ----
+// H23 (CSWGuiCreateItem row handler 0x008D50E0, entry) reads the hovered item, looks up its upgrade type in upgrade.2da, then lists the
+// controlled character's equipped weapons/armour that take that type with what each slot holds now. Engine calls (all as the engine does them):
+// upgrade.2da = New(0x54) + C2DA ctor(resref "upgrade", 0) + Load (0x008c7f60 pattern); installed names = New(0x30c) + CSWSItem ctor(0x7f000000)
+// + LoadFromTemplate (CSWGuiUpgrade::OnPanelAdded 0x008cc660 pattern), cached per 2DA row and kept alive (never freed: a few hundred bytes each).
+constexpr uintptr_t kAddrCreateEntered = 0x008D50E0;     // CSWGuiCreateItem row-description handler (DB: OnControlXButton, B24)
+constexpr uintptr_t kAddrC2daCtor = 0x0071AD40;          // C2DA ctor thiscall(this, CResRef by value (16 B), int) RET 0x14
+constexpr uintptr_t kAddrC2daLoad = 0x0071C3D0;          // C2DA::Load2DArray fastcall(this)
+constexpr uintptr_t kAddrItemCtor = 0x005FFD60;          // CSWSItem::Constructor thiscall(this, objectId) RET 4, object 0x30c
+constexpr uintptr_t kAddrResRefFromExo = 0x00710810;     // CResRef ctor thiscall(this, const CExoString*) RET 4
+constexpr uintptr_t kAddrLoadFromTemplate = 0x00601610;  // CSWSItem::LoadFromTemplate thiscall(this, CResRef*) RET 4
+constexpr uintptr_t kAddrGetUpgradableType = 0x006076D0; // CSWSItem::GetUpgradableType thiscall(this, unused) RET 4 -> class 0..4
+constexpr int kCreateModeOff = 0x3634;                   // bit 1 set = Create branch (skill text), clear = Breakdown (sell value)
+constexpr int kCreateDescOff = 0x3BCC;                   // embedded LB_DESCRIPTION control
+constexpr int kItemTemplateOff = 0x28;                   // CSWSItem template resref, CExoString {char*, len}
+constexpr int kItemUpgSlotsOff = 0x2F4;                  // 6 x upgrade.2da row (0xffffffff empty)
+constexpr int kCcMaxRows2da = 640;
+constexpr int kCcNameCap = 48;
+
+struct UpgTable {
+    int state;   // 0 not tried, 1 loaded, -1 failed (never retried)
+    int rows;
+    char tmpl[kCcMaxRows2da][17];
+    int8_t type[kCcMaxRows2da];
+    int8_t nameState[kCcMaxRows2da];   // 0 not tried, 1 ok, -1 failed
+    char name[kCcMaxRows2da][kCcNameCap];
+};
+UpgTable g_upg = {};
+
+bool c2daString(uintptr_t tda, int row, const char* col, char* out, int cap) {
+    out[0] = 0;
+    using Fn = bool (__thiscall*)(uintptr_t, int, void*, void*);
+    itemcmp::icr::ExoStr c, v{0, 0};
+    itemcmp::icr::exoInit(c, col);
+    const bool ok = reinterpret_cast<Fn>(gameaddr::C2daGetString)(tda, row, &c, &v);
+    if (ok && v.p) itemcmp::icr::exoRead(v, out, cap);
+    if (v.p) itemcmp::icr::exoFree(v);
+    itemcmp::icr::exoFree(c);
+    return ok && out[0] != 0;
+}
+
+void loadUpgradeTable() {
+    if (g_upg.state != 0) return;
+    g_upg.state = -1;
+    using NewFn = void* (__cdecl*)(unsigned);
+    using CtorFn = void (__thiscall*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, int);
+    using LoadFn = void (__thiscall*)(void*);
+    void* mem = reinterpret_cast<NewFn>(gameaddr::New)(0x54);
+    if (!mem) { logf("[WBU-CC] upgrade.2da alloc failed"); return; }
+    uint32_t rr[4] = {};
+    memcpy(rr, "upgrade", 7);
+    reinterpret_cast<CtorFn>(kAddrC2daCtor)(mem, rr[0], rr[1], rr[2], rr[3], 0);
+    reinterpret_cast<LoadFn>(kAddrC2daLoad)(mem);
+    const uintptr_t tda = P(mem);
+    uint32_t rows = 0;
+    if (!rd(S_LIST, tda, 0x24, &rows) || rows == 0 || rows > 4096) { logf("[WBU-CC] upgrade.2da rows unreadable (%u)", rows); return; }
+    int n = static_cast<int>(rows) < kCcMaxRows2da ? static_cast<int>(rows) : kCcMaxRows2da;
+    int typed = 0;
+    for (int r = 0; r < n; ++r) {
+        char t[24];
+        c2daString(tda, r, "Template", g_upg.tmpl[r], sizeof g_upg.tmpl[r]);
+        g_upg.type[r] = -1;
+        if (c2daString(tda, r, "UpgradeType", t, sizeof t) && t[0] >= '0' && t[0] <= '9') { g_upg.type[r] = static_cast<int8_t>(atoi(t)); ++typed; }
+    }
+    g_upg.rows = n;
+    g_upg.state = 1;
+    logf("[WBU-CC] upgrade.2da loaded rows=%u used=%d typed=%d row0='%s'", rows, n, typed, g_upg.tmpl[0]);
+}
+
+int upgRowOfTemplate(const char* tmpl) {
+    if (!tmpl || !tmpl[0] || g_upg.state != 1) return -1;
+    for (int r = 0; r < g_upg.rows; ++r)
+        if (_stricmp(g_upg.tmpl[r], tmpl) == 0) return r;
+    return -1;
+}
+
+bool itemTemplate(uintptr_t item, char* out, int cap) {
+    out[0] = 0;
+    return item && saferead::readExo(S_ITEM, item + kItemTemplateOff, out, cap, cap - 1, true) > 0;
+}
+
+bool itemDisplayName(uintptr_t item, char* out, unsigned cap) {
+    out[0] = 0;
+    itemcmp::icr::BaseRead b;
+    if (!item || !itemcmp::icr::readBase(item, &b)) return false;
+    return itemcmp::icr::readName(item, b.nameRef, out, cap) && out[0];
+}
+
+// Component name for an upgrade.2da row (nullptr when unknown); builds the template item once.
+const char* upgRowName(int row) {
+    if (row < 0 || row >= g_upg.rows) return nullptr;
+    if (g_upg.nameState[row] == 0) {
+        g_upg.nameState[row] = -1;
+        using NewFn = void* (__cdecl*)(unsigned);
+        using ItemCtorFn = void* (__thiscall*)(void*, uint32_t);
+        using RrFn = void* (__thiscall*)(void*, const void*);
+        using LoadFn = int (__thiscall*)(void*, void*);
+        if (g_upg.tmpl[row][0]) {
+            void* mem = reinterpret_cast<NewFn>(gameaddr::New)(0x30c);
+            if (mem) {
+                reinterpret_cast<ItemCtorFn>(kAddrItemCtor)(mem, 0x7f000000u);
+                itemcmp::icr::ExoStr s;
+                itemcmp::icr::exoInit(s, g_upg.tmpl[row]);
+                uint32_t rr[5] = {};
+                reinterpret_cast<RrFn>(kAddrResRefFromExo)(rr, &s);
+                itemcmp::icr::exoFree(s);
+                const int ok = reinterpret_cast<LoadFn>(kAddrLoadFromTemplate)(mem, rr);
+                if (ok && itemDisplayName(P(mem), g_upg.name[row], kCcNameCap)) g_upg.nameState[row] = 1;
+                logf("[WBU-CC] template row=%d '%s' load=%d name='%s'", row, g_upg.tmpl[row], ok, g_upg.name[row]);
+            }
+        }
+    }
+    return g_upg.nameState[row] == 1 ? g_upg.name[row] : nullptr;
+}
+
+
+// Built while the Create layout loads (StopLoadFromLayout entry): label clones of LBL_RELATEDSKILL (the collapsed "Current Skill" text).
+void ccBuild(uintptr_t panel) {
+    g_cc = {};
+    for (int i = 0; i < wbu::kCcRows; ++i) {
+        g_cc.lbl[i] = stripLabel(panel, "LBL_RELATEDSKILL", "CC", &g_cc.idx[i], i == 0);
+        if (!g_cc.lbl[i]) break;
+        g_cc.n = i + 1;
+    }
+    g_cc.panel = g_cc.n >= 2 ? panel : 0;
+    logf("[WBU-CC] create box labels=%d panel=%lx", g_cc.n, U(panel));
+}
+
+bool ccLive(uintptr_t panel) {
+    if (!panel || g_cc.panel != panel || g_cc.n < 2) return false;
+    int arr = 0, cnt = 0;
+    if (!guikit::detail::rdInt(panel, guikit::Panel_CtlArray, &arr) || !guikit::detail::rdInt(panel, guikit::Panel_CtlCount, &cnt) || !arr) return false;
+    for (int i = 0; i < g_cc.n; ++i)
+        if (!cmpIdxOk(arr, cnt, g_cc.idx[i], g_cc.lbl[i])) return false;
+    return true;
+}
+
+void ccHide(uintptr_t panel) {
+    if (!g_cc.shown || !ccLive(panel)) { g_cc.shown = false; return; }
+    for (int i = 0; i < g_cc.n; ++i) guikit::setVisible(g_cc.lbl[i], false);
+    if (g_cc.haveLb) guikit::setRect(panel + kCreateDescOff, g_cc.lb[0], g_cc.lb[1], g_cc.lb[2], g_cc.lb[3]);
+    g_cc.shown = false;
+}
+
+void ccDraw(uintptr_t panel, const wbu::CcBoxOut& o) {
+    const uintptr_t lb = panel + kCreateDescOff;
+    int x = 0, y = 0, w = 0, h = 0;
+    if (!g_cc.haveLb) {
+        if (!guikit::getExtent(lb, &x, &y, &w, &h) || w < 120 || h < 120) { logf("[WBU-CC] LB_DESCRIPTION extent bad [%d,%d,%d,%d], box off", x, y, w, h); return; }
+        g_cc.lb[0] = x; g_cc.lb[1] = y; g_cc.lb[2] = w; g_cc.lb[3] = h; g_cc.haveLb = true;
+    } else if (guikit::getExtent(lb, &x, &y, &w, &h) && g_cc.shown && (x != g_cc.lb[0] || y != g_cc.lb[1] || w != g_cc.lb[2])) {
+        logf("[WBU-CC] LB_DESCRIPTION moved by the engine [%d,%d,%d,%d] (was [%d,%d,%d,%d])", x, y, w, h, g_cc.lb[0], g_cc.lb[1], g_cc.lb[2], g_cc.lb[3]);
+    }
+    int sw = 0, sh = 0;
+    cmpScreen(&sw, &sh);
+    int rows = o.nRows < g_cc.n ? o.nRows : g_cc.n;
+    int pad = 4 * sh / 600; if (pad < 2) pad = 2;
+    int rowH = 15 * sh / 600; if (rowH < 10) rowH = 10;
+    const int boxH = rows * rowH + 2 * pad;
+    const int newH = g_cc.lb[3] - boxH;
+    if (newH < g_cc.lb[3] / 2) { logf("[WBU-CC] box too tall (%d of %d), off", boxH, g_cc.lb[3]); return; }
+    guikit::setRect(lb, g_cc.lb[0], g_cc.lb[1], g_cc.lb[2], newH);
+    const int innerW = g_cc.lb[2] - 2 * pad;
+    const textfit::TextCtx tc = { sh / 600.0f, 1.03f, 1.0f };
+    for (int i = 0; i < g_cc.n; ++i) {
+        if (i >= rows) { guikit::setVisible(g_cc.lbl[i], false); continue; }
+        char fit[96];
+        textfit::fitText(tc, o.rows[i], static_cast<float>(innerW - 4), fit, sizeof fit, textfit::F10);
+        guikit::setRect(g_cc.lbl[i], g_cc.lb[0] + pad, g_cc.lb[1] + newH + pad + i * rowH, innerW, rowH);
+        guikit::setText(g_cc.lbl[i], fit);
+        if (i == 0) cmpColor(g_cc.lbl[i], wbu::kVanillaCyan.r, wbu::kVanillaCyan.g, wbu::kVanillaCyan.b);
+        else if (o.dim[i]) cmpColor(g_cc.lbl[i], 0.55f, 0.55f, 0.55f);
+        else cmpColor(g_cc.lbl[i], 0.9f, 0.9f, 0.9f);
+        guikit::setVisible(g_cc.lbl[i], true);
+    }
+    g_cc.shown = true;
+}
+
+// Hovered row -> item (the engine converts the row's client id first, 008d50e0.c:186-192; ISF's untranslated read is the fallback).
+uintptr_t ccRowItem(uintptr_t row) {
+    uint32_t id = 0, app = 0, objTable = 0;
+    if (!rd(S_LIST, row, 0x1D0, &id) || id == 0 || id == 0x7f000000u) return 0;
+    if (rd(S_LIST, gameaddr::AppGlobal, 0, &app) && app && rd(S_LIST, app, 8, &objTable) && objTable) {
+        using ConvFn = uint32_t (__thiscall*)(uintptr_t, uint32_t);
+        using GetFn = uintptr_t (__thiscall*)(uintptr_t, uint32_t);
+        const uint32_t sid = reinterpret_cast<ConvFn>(gameaddr::ClientToServerObjectId)(objTable, id);
+        const uintptr_t it = sid ? reinterpret_cast<GetFn>(gameaddr::GetItemByObjectId)(objTable, sid) : 0;
+        if (it) return it;
+    }
+    return itemcmp::icr::viewedFromRow(id);
+}
+
+void ccRefresh(uintptr_t panel, uintptr_t row) {
+    saferead::beginScope();
+    uint32_t mode = 0, r50 = 0;
+    rd(S_PANEL, panel, kCreateModeOff, &mode);
+    const bool createMode = ((mode >> 1) & 1) != 0;
+    const uintptr_t item = (rd(S_LIST, row, 0x50, &r50) && r50) ? ccRowItem(row) : 0;
+    if (!createMode || !item) { ccHide(panel); if (item != g_cc.lastItem) { g_cc.lastItem = item; if (g_cfgVerbose) logf("[WBU-CC] hide mode=%x item=%lx", mode, U(item)); } return; }
+    loadUpgradeTable();
+    char tmpl[24];
+    itemTemplate(item, tmpl, sizeof tmpl);
+    const int hRow = upgRowOfTemplate(tmpl);
+    const int hType = hRow >= 0 ? g_upg.type[hRow] : -1;
+
+    wbu::CcEquipped eq[3] = {};
+    char names[3][64] = {};
+    int nEq = 0;
+    uintptr_t slots[7] = {};
+    const uintptr_t client = party::controlledCreature();
+    const uintptr_t srv = client ? party::serverCreature(client) : 0;
+    if (hType >= 0 && srv) {
+        itemcmp::icr::slotItemPtrs(srv, slots);
+        const uintptr_t pick[3] = {slots[0], slots[1], slots[2]};   // right hand, left hand, armour
+        for (int k = 0; k < 3; ++k) {
+            const uintptr_t it = pick[k];
+            if (!it) continue;
+            using ClsFn = uint8_t (__thiscall*)(uintptr_t, int);
+            const int cls = reinterpret_cast<ClsFn>(kAddrGetUpgradableType)(it, 0);
+            if (cls < 1 || cls > wbu::kUpgClasses) continue;
+            wbu::CcEquipped& e = eq[nEq];
+            if (!itemDisplayName(it, names[nEq], sizeof names[nEq])) snprintf(names[nEq], sizeof names[nEq], "%s", k == 2 ? "Armour" : "Weapon");
+            e.name = names[nEq];
+            e.cls = cls;
+            for (int s = 0; s < wbu::kUpgSlots; ++s) {
+                uint32_t v = 0xffffffffu;
+                rd(S_ITEM, it, kItemUpgSlotsOff + s * 4, &v);
+                const int ur = static_cast<int32_t>(v);
+                if (ur < 0) { e.installed[s] = nullptr; continue; }
+                const char* nm = upgRowName(ur);
+                e.installed[s] = nm ? nm : "";
+            }
+            ++nEq;
+        }
+    }
+    wbu::CcBoxOut o;
+    wbu::buildCreateBox(hType, eq, nEq, &o);
+    if (item != g_cc.lastItem) {
+        g_cc.lastItem = item;
+        logf("[WBU-CC] hover item=%lx tmpl='%s' row=%d type=%d mode=%x equipped=%d rows=%d | %s | %s | %s", U(item), tmpl, hRow, hType, mode, nEq, o.nRows,
+             o.nRows > 0 ? o.rows[0] : "-", o.nRows > 1 ? o.rows[1] : "-", o.nRows > 2 ? o.rows[2] : "-");
+    }
+    if (o.nRows == 0 || !ccLive(panel)) { ccHide(panel); return; }
+    ccDraw(panel, o);
+}
+
 }  // namespace
 
 extern "C" {
@@ -1273,6 +1531,7 @@ void __cdecl WbuCreateCancel(void* self, void* ret) {
     if (!g_switchInProgress) {
         g_screenState = wbu::ScreenState::HUB;
         g_activeCreatePanel = 0;
+        g_cc = {};   // panel is closing: forget the CC labels without touching them
         logf("[WBU] CREATE closed -> HUB");
     }
 }
@@ -1371,6 +1630,8 @@ void __cdecl WbuStopLoadFromLayout(void* panel, void* ret) {
         } else {
             logf("[WBU] BTN_SWITCH skipped on CREATE panel=%lx (switchBtn=%d noUpgrade=%u)", U(p), switchBtn, noUpgrade);
         }
+        if (g_cfgCraftingCompare != 0) ccBuild(p);
+        else g_cc = {};
     } else if (p == g_pendingUpgradePanel) {
         g_pendingUpgradePanel = 0;
         g_screenState = wbu::ScreenState::UPGRADE_LIST;
@@ -1467,6 +1728,7 @@ void __cdecl WbuHideUpgrade(void* inGameGui, void* ret) {
     resetWbuColorState();
     g_screenState = wbu::ScreenState::CLOSED;
     g_activeCreatePanel = 0;
+    g_cc = {};
     g_activeUpgradePanel = 0;
     g_pendingCreatePanel = 0;
     g_pendingUpgradePanel = 0;
@@ -1643,6 +1905,16 @@ void __cdecl WbuControlEntered(void* wb, void* ret, void* rowCtrl) {
         writeWorkingItemModelVar(sc, targetMv);
         logf("[WBU-P7] Crystal hover preview row=%d base=%u modelVar=%u", rowIdx, base, static_cast<unsigned>(targetMv));
     }
+}
+
+// H23: CSWGuiCreateItem row-description handler 0x008D50E0 (ECX = Create screen, [esp+0] = ret, [esp+4] = row control). Entry detour:
+// the engine fills LB_DESCRIPTION after us; the CC box lives under it. Ungated "reached" lines answer hover vs click (play row WB-CC1).
+void __cdecl WbuCreateEntered(void* self, void* ret, void* rowCtrl) {
+    (void)ret;
+    static int reached = 0;
+    if (reached < 6) { ++reached; logf("[WBU-CC] H23 reached #%d panel=%lx row=%lx ours=%d", reached, U(P(self)), U(P(rowCtrl)), P(self) == g_cc.panel ? 1 : 0); }
+    if (!g_armed || !self || !rowCtrl || g_cfgCraftingCompare == 0 || P(self) != g_cc.panel) return;
+    ccRefresh(P(self), P(rowCtrl));
 }
 
 // H21: CSWGuiUpgrade::CloseItems (ECX = workbench, [esp+0] = ret).

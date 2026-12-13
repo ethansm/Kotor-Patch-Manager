@@ -1098,4 +1098,73 @@ inline const char* colorCrystalSentence(const char* name, size_t len) {
     return nullptr;
 }
 
+// ---- CC1: Create-screen "what is equipped" box (doc 55 sec 9, recon .claude/research/wbu_create_compare/RECON.md) ----
+// Upgrade class of an item = CSWSItem::GetUpgradableType 0x006076d0 (1 lightsaber, 2 blaster, 3 melee, 4 armour, 0 none).
+// Slot type table = swkotor2.exe 0x009a84e8 (stride 0xc, 0x48 per class, first dword = upgrade.2da "UpgradeType", -1 = no slot).
+// item+0x2F4+slot*4 = upgrade.2da row of the installed upgrade (0xffffffff empty).
+constexpr int kUpgClasses = 4, kUpgSlots = 6, kCcRows = 5;
+constexpr int8_t kUpgSlotType[kUpgClasses][kUpgSlots] = {
+    {0, -1, 0, 1, 2, 3}, {4, 5, 6, -1, -1, -1}, {7, 8, 9, -1, -1, -1}, {10, 11, -1, -1, -1, -1}};
+
+// Short slot name per upgrade type (from the exe slot icons i_powerc/i_lens/i_emitter/...). Lightsaber slot 0 is the colour crystal.
+inline const char* upgradeSlotLabel(int cls, int slot) {
+    if (cls < 1 || cls > kUpgClasses || slot < 0 || slot >= kUpgSlots) return "";
+    const int t = kUpgSlotType[cls - 1][slot];
+    if (cls == 1 && slot == 0) return "Colour crystal";
+    static const char* kNames[12] = {"Crystal", "Lens", "Emitter", "Energy cell", "Scope", "Power pack", "Firing chamber",
+                                     "Grip", "Edge", "Energy cell", "Overlay", "Underlay"};
+    return (t >= 0 && t < 12) ? kNames[t] : "";
+}
+
+// Slots of class `cls` that take upgrade type `type`; returns the count written to out (<= cap).
+inline int slotsTakingType(int cls, int type, int* out, int cap) {
+    if (cls < 1 || cls > kUpgClasses || type < 0 || !out) return 0;
+    int n = 0;
+    for (int s = 0; s < kUpgSlots && n < cap; ++s)
+        if (kUpgSlotType[cls - 1][s] == type) out[n++] = s;
+    return n;
+}
+
+// One equipped item as the box sees it. installed[s]: nullptr = empty slot, "" = filled but name unknown, else the component name.
+struct CcEquipped {
+    const char* name;    // item display name
+    int cls;             // upgrade class 1..4 (0 = not upgradable)
+    const char* installed[kUpgSlots];
+};
+struct CcBoxOut {
+    int nRows;                  // 0 = show nothing (hovered item is not an upgrade)
+    char rows[kCcRows][96];     // row 0 = header
+    bool dim[kCcRows];          // empty slot / no compatible item
+};
+
+// Builds the box for a hovered upgrade of type `hoverType` (-1 = not an upgrade -> nRows 0).
+inline void buildCreateBox(int hoverType, const CcEquipped* eq, int nEq, CcBoxOut* out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (hoverType < 0 || hoverType > 11) return;
+    static const char* kHdr[12] = {"crystals", "lenses", "emitters", "energy cells", "scopes", "power packs", "firing chambers",
+                                   "grips", "edges", "energy cells", "overlays", "underlays"};
+    snprintf(out->rows[0], sizeof out->rows[0], "Equipped %s", kHdr[hoverType]);
+    out->nRows = 1;
+    for (int i = 0; i < nEq && eq && out->nRows < kCcRows; ++i) {
+        int slots[kUpgSlots];
+        const int ns = slotsTakingType(eq[i].cls, hoverType, slots, kUpgSlots);
+        for (int k = 0; k < ns && out->nRows < kCcRows; ++k) {
+            const char* inst = eq[i].installed[slots[k]];
+            const char* nm = eq[i].name && eq[i].name[0] ? eq[i].name : "Item";
+            char* r = out->rows[out->nRows];
+            const char* what = inst == nullptr ? "empty" : (inst[0] ? inst : "unknown");
+            if (ns > 1) snprintf(r, sizeof out->rows[0], "%s, %s: %s", nm, upgradeSlotLabel(eq[i].cls, slots[k]), what);
+            else snprintf(r, sizeof out->rows[0], "%s: %s", nm, what);
+            out->dim[out->nRows] = inst == nullptr;
+            ++out->nRows;
+        }
+    }
+    if (out->nRows == 1) {
+        snprintf(out->rows[1], sizeof out->rows[1], "No equipped item takes this");
+        out->dim[1] = true;
+        out->nRows = 2;
+    }
+}
+
 }  // namespace wbu

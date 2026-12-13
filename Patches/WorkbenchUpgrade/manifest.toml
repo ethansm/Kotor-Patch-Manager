@@ -1,7 +1,7 @@
 [patch]
 id = "workbench-upgrade"
 name = "Workbench Upgrade"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 author = "ethansm"
 description = "Switch between the workbench Create/Breakdown and Upgrade screens without closing the workbench"
 kind = "patch"

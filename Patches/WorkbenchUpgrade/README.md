@@ -1,6 +1,6 @@
 # Workbench Upgrade
 
-> **STATUS** Track: SHIPPABLE. Version 0.1.0-dev (matches manifest.toml).
+> **STATUS** Track: SHIPPABLE. Version 0.2.0-dev (matches manifest.toml).
 > **What it does / explores:** Switch between the workbench Create/Breakdown and Upgrade screens without closing the workbench (BTN_SWITCH). Adds a crafting compare box, red unmet-skill rows, a crystal colour preview and a direct-open option that skips the bench dialog.
 > **Requires:** KPM patch provider `hud-host` (interface `k2.hud@1`), Steam/Aspyr KOTOR II (hash pinned in manifest.toml `[patch.supported_versions]`), Patch Manager.
 > **Known limits:** Live play checks are still pending. Debug `initTrace` file output is present (an upstream item to remove). Version stays 0.x.y until the upstream PR.
@@ -13,6 +13,7 @@
 - **Unmet-skill rows:** rows whose skill requirement is not met are drawn in red.
 - **Crystal colour preview:** previews the crystal colour on the upgrade screen.
 - **Direct open:** opens the screen without the bench dialog (`skip_dialog`).
+- **Equipped-upgrade box (CC1):** shows the equipped item's upgrade slots on the Create screen (0.2.0-dev).
 
 ## Configuration (`workbench_upgrade.ini`, section `[workbench_upgrade]`)
 | Key | Default | Meaning |
