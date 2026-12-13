@@ -80,6 +80,19 @@ inline const char* iconForEffectIconEffect(int eff, bool* item) {
 // Badge of the effecticon row a type-0x43 effect carries (0 for the poison hook, row 0 and out of range).
 inline int effectIconBadge(int eff) { const int row = effectIconRow(eff); return row > 0 && row < kEffectIconRowCount ? kEffectIconRows[row].badge : 0; }
 
+// Beneficial effecticon.2da row (good == 1) carried by a type-0x43 effect -> its icon, else nullptr. Buff-side twin of iconForEffectIconEffect.
+inline const char* goodIconForEffectIconEffect(int eff, bool* item) {
+    *item = false;
+    const int row = effectIconRow(eff);
+    if (row <= 0 || row >= kEffectIconRowCount || kEffectIconRows[row].good != 1 || !kEffectIconRows[row].resref) return nullptr;
+    const char* r = kEffectIconRows[row].resref;
+    *item = !strncmp(r, "ii_", 3) || !strncmp(r, "iw_", 3);
+    return r;
+}
+// spells.2da 180 Force Enlightenment: one cast applies the caster's best Speed, Armor and Valor groups, each tagged with its own SetEffectIcon
+// row (k_inc_force.nss:5221) but all under this one spell id. Drawn as those component icons instead of the composite ip_frcenlight.
+constexpr int Spell_ForceEnlightenment = 180;
+
 // Distinct tracked spell ids on the creature, in application order, each with its remaining-duration ratio.
 inline int collectBuffs(uintptr_t creature, int day, int ms, bool haveTime, Buff* out, int maxOut, bool debuff = false, float minRatio = 0.0f) {
     int arr = 0, count = 0;
@@ -92,7 +105,8 @@ inline int collectBuffs(uintptr_t creature, int day, int ms, bool haveTime, Buff
         bool item = false;
         const char* resref = iconForSpell(spell, debuff, &item);
         bool viaIcon = false;
-        if (!resref && debuff) { resref = iconForEffectIconEffect(eff, &item); viaIcon = resref != nullptr; }
+        if (!debuff && spell == Spell_ForceEnlightenment) { resref = goodIconForEffectIconEffect(eff, &item); viaIcon = resref != nullptr; }   // component icons, not ip_frcenlight
+        else if (!resref && debuff) { resref = iconForEffectIconEffect(eff, &item); viaIcon = resref != nullptr; }
         const int badge = !resref || !debuff ? 0 : viaIcon ? effectIconBadge(eff) : debuffBadge(spell);   // script-applied debuff (Slow): no mappable spell id
         if (!resref) continue;
         bool dup = false;
