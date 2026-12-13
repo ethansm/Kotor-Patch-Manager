@@ -40,10 +40,14 @@
 #include "EquipPanel.h"
 #include "EquipBoxLogic.h"
 #include "../Common/Party.h"             // EQ-P1 B party fingerprint (probe only): table / member / serverCreature
+#include "ComparePopup.h"       // equip-compare debug window: pure layout / scroll / title logic (compare_debug)
+#include "../Common/GearButton.h"         // gear icon art + geometry (shared with mod-config)
 #include "../Common/ItemCompareRead.h"  // engine memory -> CompareInput (viewedFromRow / readFacts / fillSlots)
 #include <new>               // placement new: in-place reset of the compare input
 #include "../Common/TextFit.h"          // textfit::fitText: pixel-width "..." cut of each band line
 #include "CompareBand.h"      // pure show/hide + dedupe-key helpers
+#include "../Common/GuiInput.h"         // k2input::Client: wheel over the compare box (provider gui-input, optional: without it the box just does not scroll)
+static_assert(cband::kPairSep == itemcmp::kPairSep, "pair separator must match between the formatter and the box");
 #include "BoxGeometry.h"      // compare box sizing (pure)
 #include "StripLayout.h"      // VU4 strip: four state slot rects and the sort rect (pure)
 #include "StripClick.h"       // VU4 strip: hover / click region decisions (pure)
@@ -134,6 +138,9 @@ struct Config {
     unsigned mask = 0;
     isf::SortOrder order = isf::SO_Category;   // [Inventory] sort_order (WI-154); vanilla also forces sort off
     bool compare = false;                      // [Inventory] compare (S10): equip-compare band; labels built at PANEL_BUILD, live gate at each select
+    bool compareScroll = true;                 // [Inventory] compare_scroll: mouse wheel over the compare box walks the full list (gui-input)
+    bool compareDebug = false;                 // [Inventory] compare_debug: gear by the equip compare box opens a window with every row and raw datapoint
+    bool compareRaw = false;                   // [Inventory] compare_raw: the scroll view also lists the raw datapoints of the viewed and equipped items
     bool bannerFilter = true;                  // [Inventory] banner_shows_filter (P-A): the top caption names the active filter even while the strip is live
     bool strip = true;                         // [Inventory] strip (VU4): own strip above LB_ITEMS; read at PANEL_BUILD, applies at the next open
 };
@@ -350,10 +357,13 @@ void loadIni(bool force) {
     c.strip = GetPrivateProfileIntA("Inventory", "strip", 1, IniName) != 0;
     c.bannerFilter = GetPrivateProfileIntA("Inventory", "banner_shows_filter", 1, IniName) != 0;
     c.compare = GetPrivateProfileIntA("Inventory", "compare", 1, IniName) != 0;
+    c.compareScroll = GetPrivateProfileIntA("Inventory", "compare_scroll", 1, IniName) != 0;
+    c.compareRaw = GetPrivateProfileIntA("Inventory", "compare_raw", 0, IniName) != 0;
+    c.compareDebug = GetPrivateProfileIntA("Inventory", "compare_debug", 0, IniName) != 0;
     if (c.sort != g_cfg.sort || c.tint != g_cfg.tint || c.cycle != g_cfg.cycle || c.mask != g_cfg.mask || c.order != g_cfg.order ||
-        c.strip != g_cfg.strip || c.bannerFilter != g_cfg.bannerFilter || c.compare != g_cfg.compare || force)
-        logf("config: sort=%d tint=%d cycle=%d cycle_mask=%x sort_order=%d strip=%d banner=%d compare=%d", c.sort, c.tint, c.cycle, c.mask,
-             (int)c.order, c.strip, c.bannerFilter, c.compare);
+        c.strip != g_cfg.strip || c.bannerFilter != g_cfg.bannerFilter || c.compare != g_cfg.compare || c.compareScroll != g_cfg.compareScroll || c.compareRaw != g_cfg.compareRaw || c.compareDebug != g_cfg.compareDebug || force)
+        logf("config: sort=%d tint=%d cycle=%d cycle_mask=%x sort_order=%d strip=%d banner=%d compare=%d scroll=%d raw=%d", c.sort, c.tint, c.cycle, c.mask,
+             (int)c.order, c.strip, c.bannerFilter, c.compare, c.compareScroll, c.compareRaw);
     g_cfg = c;
 }
 
@@ -889,6 +899,7 @@ struct CmpBox {
     uintptr_t hdr; int hdrIdx;               // equipped-item name, right end of row 1 (optional: without it the header keeps its own line)
     uintptr_t credCap; int credCapIdx;       // 'Credits' caption clone (the vanilla label becomes the frame around caption + number)
     uintptr_t name[CmpRows], val[CmpRows]; int nameIdx[CmpRows], valIdx[CmpRows];
+    uintptr_t xc[CmpRows][2]; int xcIdx[CmpRows][2]; bool extra;   // cells 3 and 4 of a packed line (optional: without them lines pack two cells at most)
     int lbX, lbY, lbW, lbH;                // original description extent (engine px), valid while have
     int boxX, boxY, boxW, boxH;            // computed box rect
     bool have, shrunk; int reapplied;
@@ -902,7 +913,7 @@ eqbox::State g_eqState = eqbox::initialState();
 cband::Key g_cmpKey;
 bool g_cmpKeyValid = false, g_cmpShown = false;
 // Per-category log budgets so chatty sel/rects/hide lines cannot starve the one-per-populate creature lines.
-enum CmpLogCat { LogRects, LogSel, LogCreature, LogHide, LogMismatch, LogEmpty, LogSame, LogFacts, LogHit, LogProps, LogProbe, LogCats };   // LogEmpty: sel lines with nBand==0, so a full LogSel budget cannot hide the failing select
+enum CmpLogCat { LogRects, LogSel, LogCreature, LogHide, LogMismatch, LogEmpty, LogSame, LogFacts, LogHit, LogProps, LogProbe, LogFull, LogCats };   // LogEmpty: sel lines with nBand==0, so a full LogSel budget cannot hide the failing select
 int g_cmpLogLines[LogCats] = {};
 constexpr int CmpLogCap = 400, PanelCreatureOff = 0x2D0;   // panel+0x2D0 = creature (EQ-P1 credoff): only compared and logged, never trusted
 
@@ -918,6 +929,9 @@ bool cmpLive(int panel) {
     if (g_cmp.hdr && !cmpIdxOk(arr, cnt, g_cmp.hdrIdx, g_cmp.hdr)) return false;
     for (int i = 0; i < CmpRows; ++i)
         if (!cmpIdxOk(arr, cnt, g_cmp.nameIdx[i], g_cmp.name[i]) || !cmpIdxOk(arr, cnt, g_cmp.valIdx[i], g_cmp.val[i])) return false;
+    if (g_cmp.extra)
+        for (int i = 0; i < CmpRows; ++i)
+            for (int k = 0; k < 2; ++k) if (!cmpIdxOk(arr, cnt, g_cmp.xcIdx[i][k], g_cmp.xc[i][k])) return false;
     if (g_cmp.lb) {   // review r01 F2: the cached description list must still be the panel's (never write a freed control)
         const bool inArr = g_cmp.lbIdx >= 0 ? cmpIdxOk(arr, cnt, g_cmp.lbIdx, g_cmp.lb) : rd<int>(panel, PanelDescListOff) == static_cast<int>(g_cmp.lb);
         if (!inArr) return false;
@@ -1026,6 +1040,8 @@ void cmpRestoreList() {
     g_cmp.shrunk = false;
 }
 
+void cmpHideExtra(int i) { if (g_cmp.extra) { guikit::setVisible(g_cmp.xc[i][0], false); guikit::setVisible(g_cmp.xc[i][1], false); } }
+
 void cmpHide(int panel) {
     g_cmpKeyValid = false;
     if (!g_cmpShown && !g_cmp.shrunk) return;
@@ -1033,7 +1049,7 @@ void cmpHide(int panel) {
     if (!cmpLive(panel)) return;
     if (g_cmp.frame) guikit::setVisible(g_cmp.frame, false);
     if (g_cmp.hdr) guikit::setVisible(g_cmp.hdr, false);
-    for (int i = 0; i < CmpRows; ++i) { guikit::setVisible(g_cmp.name[i], false); guikit::setVisible(g_cmp.val[i], false); }
+    for (int i = 0; i < CmpRows; ++i) { guikit::setVisible(g_cmp.name[i], false); guikit::setVisible(g_cmp.val[i], false); cmpHideExtra(i); }
     cmpRestoreList();
 }
 
@@ -1055,6 +1071,8 @@ void cmpLeftAlign(uintptr_t c) {
     if (!guikit::setAlign(c, 9) && !warned && cmpLogOk(LogHide)) { warned = true; logd("ISF-CMP setAlign(9) failed for label %08x (text object unreadable?)", static_cast<unsigned>(c)); }
 }
 
+int cmpMeasure(void* ctx, const char* t) { return static_cast<int>(textfit::textPx(*static_cast<const textfit::TextCtx*>(ctx), t, static_cast<int>(strlen(t)), textfit::F16)) + 1; }
+
 void cmpDraw(const char (*lines)[64], unsigned nLines, const char* hdrText) {
     int sw = 0, sh = 0;
     if (!cmpScreen(&sw, &sh)) return;
@@ -1073,8 +1091,36 @@ void cmpDraw(const char (*lines)[64], unsigned nLines, const char* hdrText) {
     if (g_cmp.frame) { guikit::setRect(g_cmp.frame, g_cmp.boxX, g_cmp.boxY, g_cmp.boxW, g_cmp.boxH); guikit::setVisible(g_cmp.frame, true); }
     for (int i = 0; i < CmpRows; ++i) {
         const bool used = static_cast<unsigned>(i) < nLines && lines[i][0];
-        if (!used) { guikit::setVisible(g_cmp.name[i], false); guikit::setVisible(g_cmp.val[i], false); continue; }
+        if (!used) { guikit::setVisible(g_cmp.name[i], false); guikit::setVisible(g_cmp.val[i], false); cmpHideExtra(i); continue; }
         const char* t = lines[i];
+        if (const unsigned pa = cband::pairAt(t)) {   // row 0 packs only in the scroll view (title | position tag)   // packed line: c0 flush left, the last cell flush right, the rest evenly spaced (pixel positions, no align constant)
+            (void)pa;
+            const int y = g_cmp.boxY + pad + i * rowH;
+            unsigned cs[4], cl[4];
+            const unsigned nc = cband::splitCells(t, cs, cl, g_cmp.extra ? 4u : 2u);
+            uintptr_t wd[4] = { g_cmp.name[i], g_cmp.val[i], g_cmp.extra ? g_cmp.xc[i][0] : 0, g_cmp.extra ? g_cmp.xc[i][1] : 0 };
+            char tx[4][64]; int dw[4], off[4];
+            for (unsigned c = 0; c < nc; ++c) {
+                char raw[64] = {0}; memcpy(raw, t + cs[c], cl[c] > 63 ? 63 : cl[c]);
+                textfit::fitText(tc, raw, static_cast<float>(innerW - 8), tx[c], sizeof tx[c], textfit::F16);   // compare() sized the cells to fit, so this cut is a safety net only
+                dw[c] = static_cast<int>(textfit::textPx(tc, tx[c], static_cast<int>(strlen(tx[c])), textfit::F16)) + 4;
+            }
+            if (i == 0 && nc == 2 && dw[0] + 14 * sh / 600 + dw[1] > innerW) {   // scroll view title: the position tag keeps its width, the title is cut to the rest
+                char raw0[64] = {0}; memcpy(raw0, t + cs[0], cl[0] > 63 ? 63 : cl[0]);
+                textfit::fitText(tc, raw0, static_cast<float>(innerW - dw[1] - 14 * sh / 600 - 4), tx[0], sizeof tx[0], textfit::F16);
+                dw[0] = static_cast<int>(textfit::textPx(tc, tx[0], static_cast<int>(strlen(tx[0])), textfit::F16)) + 4;
+            }
+            cband::flowOffsets(dw, nc, innerW, off);
+            for (unsigned c = 0; c < 4; ++c) {
+                if (!wd[c]) continue;
+                if (c >= nc) { guikit::setVisible(wd[c], false); continue; }
+                guikit::setRect(wd[c], g_cmp.boxX + pad + off[c], y, dw[c], rowH);
+                guikit::setText(wd[c], tx[c]); cmpKindColor(wd[c], i == 0 ? (c == 0 ? cband::RK_Header : cband::RK_Dim) : cband::rowKind(tx[c], false), false);
+                cmpLeftAlign(wd[c]); guikit::setVisible(wd[c], true);
+            }
+            continue;
+        }
+        cmpHideExtra(i);   // a plain or name|value row never shows the extra cells of an earlier packed line
         const bool hasHdr = hdrText && hdrText[0] && g_cmp.hdr;
         const cband::RowKind k = cband::rowKind(t, i == 0 && !hasHdr);   // merged: row 0 is a stat row, the header is the right-hand label
         const unsigned sp = i == 0 ? 0 : cband::splitName(t);
@@ -1153,6 +1199,221 @@ void cmpCatchUp() {
     g_cmp.reapplied = 0;
     if (g_want.show) { if (cmpShrink(panel, g_want.geoRows)) { cmpDraw(g_want.block, g_want.n, g_want.hdr); g_cmpShown = true; } }
     else if (g_cmpShown || g_cmp.shrunk) cmpHide(panel);
+}
+
+// ---- scroll view of the compare box -------------------------------------------------------------------------------------------------
+// The resting box is the condensed block (packed, "N more"). The mouse wheel over the box (gui-input) enters the FULL view: every row of the
+// comparison on its own line, CmpRows-1 body rows at a time, wheel down walks it, wheel up walks back and leaves it at the top. The title row
+// carries the position ("3-7/18"). It exists to show everything the comparison knows, so what to condense is decided from real data.
+struct CmpFull { unsigned n = 0; char lines[itemcmp::kFullMax][64]; char viewed[64]; bool ok = false; } g_full;   // static: ~5 KB, never on the hook stack
+struct CmpRest { unsigned n = 0; int geoRows = 4; char block[6][64]; char hdr[64]; } g_rest;                        // the resting (condensed) display of the current select
+cband::Scroll g_scroll;
+volatile LONG g_wheelAccum = 0;
+k2input::Client g_input;
+bool g_wheelSub = false; unsigned g_wheelTick = 0, g_wheelFails = 0;
+constexpr unsigned CmpWin = CmpRows - 1;   // body rows of the scroll view
+// Nothing clears g_cmpShown when the inventory / equip screen closes, so the wheel test alone would keep eating the camera zoom over the old box
+// rect in the world. g_cmpOnScreen (set per HUD frame, read by the wheel callback): inventory = the panel still holds its rows (OnPanelRemoved
+// 0x8A7520 deletes them and zeroes +0x24B0/+0x24B4 on close, address-DB verified); equip (no known close signal) = a select on it within 30 s
+// (equip selects follow the cursor over the list, so moving to the box keeps it fresh; after a close the dead zone lasts at most 30 s).
+bool g_cmpOnScreen = false;
+DWORD g_cmpSelTick = 0;
+bool cmpOnScreen() {
+    if (!g_cmpShown || !g_cmp.panel) return false;
+    const int panel = g_cmp.panel;
+    if (rd<unsigned>(panel, 0) == InventoryVtable) {
+        const int arr = rd<int>(panel, PanelRowArrayOff), cnt = rd<int>(panel, PanelRowCountOff);
+        return arr && cnt > 0 && cnt < 4096 && rd<int>(arr, 0) != 0;
+    }
+    return GetTickCount() - g_cmpSelTick < 30000;
+}
+
+void cmpScrollRedraw(int panel) {
+    static char win[CmpRows][64], disp2[CmpRows][64]; char hdr2[64];
+    const unsigned nb = g_full.n ? g_full.n - 1 : 0;
+    if (!g_scroll.full) {   // back to the resting view
+        g_cmp.reapplied = 0;
+        if (cmpShrink(panel, g_rest.geoRows)) { cmpDraw(g_rest.block, g_rest.n, g_rest.hdr); g_cmpShown = true; }
+        g_want.show = g_cmpShown; g_want.geoRows = g_rest.geoRows; g_want.n = g_rest.n; memcpy(g_want.block, g_rest.block, sizeof g_want.block); memcpy(g_want.hdr, g_rest.hdr, sizeof g_want.hdr);
+        return;
+    }
+    unsigned nw = 0;
+    snprintf(win[nw++], 64, "%s", g_full.lines[0]);
+    for (unsigned i = 0; i < CmpWin && static_cast<unsigned>(g_scroll.off) + i < nb; ++i) snprintf(win[nw++], 64, "%s", g_full.lines[1 + g_scroll.off + i]);
+    unsigned nd = cband::displayLines(win, nw, disp2, CmpRows, hdr2, g_full.viewed);
+    if (nd) {   // position tag as a second cell of the title row (packed: title flush left, tag flush right)
+        char tag[24];
+        if (nb > CmpWin) snprintf(tag, sizeof tag, "%d-%u/%u", g_scroll.off + 1, static_cast<unsigned>(g_scroll.off) + (nw - 1), nb);
+        else snprintf(tag, sizeof tag, "all %u", nb);
+        const size_t len = strlen(disp2[0]);
+        if (len + 2 + strlen(tag) < 63) snprintf(disp2[0] + len, 64 - len, "%c%s", cband::kPairSep, tag);
+    }
+    g_cmp.reapplied = 0;
+    if (cmpShrink(panel, CmpRows)) { cmpDraw(disp2, nd, hdr2); g_cmpShown = true; }
+    g_want.show = g_cmpShown; g_want.geoRows = CmpRows; g_want.n = nd; memcpy(g_want.block, disp2, sizeof g_want.block); memcpy(g_want.hdr, hdr2, sizeof g_want.hdr);
+}
+
+// ---- compare debug window (compare_debug=1, equip panel only) ----
+// A gear on the compare box's top-right corner toggles a window over the description area that lists every CompareOut.full line (g_full: the
+// condensed rows, and the raw datapoints when rawFull is on), one label per row, wheel-scrolled. Clones are built all-or-none at PANEL_BUILD,
+// after the box labels so they draw on top; any failure leaves the gear off. Reads g_full only: nothing is recomputed here.
+struct CmpPop {
+    int panel = 0;
+    uintptr_t frame = 0, gear = 0, row[cpop::kRows] = {};
+    int frameIdx = -1, gearIdx = -1, rowIdx[cpop::kRows] = {};
+    bool built = false, open = false, gearArt = false; int off = 0, artTries = 0, gearTxt = 0;   // gearTxt: 0 unset, 1 "i", 2 art (no text)
+    char shown[cpop::kRows][64] = {};   // last text written per row (skip identical setText)
+};
+CmpPop g_pop;
+volatile LONG g_popWheel = 0;
+
+bool popLive(int panel) {
+    if (!g_pop.built || g_pop.panel != panel) return false;
+    const int arr = rd<int>(panel, guikit::Panel_CtlArray), cnt = rd<int>(panel, guikit::Panel_CtlCount);
+    if (!arr || !cmpIdxOk(arr, cnt, g_pop.frameIdx, g_pop.frame) || !cmpIdxOk(arr, cnt, g_pop.gearIdx, g_pop.gear)) return false;
+    for (int i = 0; i < cpop::kRows; ++i) if (!cmpIdxOk(arr, cnt, g_pop.rowIdx[i], g_pop.row[i])) return false;
+    return true;
+}
+
+// Same recolour as the compare frame (teal tint, description-box fill, thin border art) for a LBL_CANTEQUIP clone.
+void popStyleFrame(uintptr_t c) {
+    const float teal[3] = {0.05098039f, 0.34901961f, 0.27058825f};
+    guikit::setBorderTint(c, teal);
+    if (guikit::g_gk.loadImage) {
+        if (void* own = guikit::g_gk.loadImage("uibit_fill_2wt")) guikit::setFill(c, own, teal);
+        void* cor = guikit::g_gk.loadImage("uibit_brdr_16wct"); void* edg = guikit::g_gk.loadImage("uibit_brdr_16wet");
+        if (cor && edg) guikit::setBorderArt(c, cor, edg);
+    }
+    guikit::setText(c, "");
+    guikit::setClickable(c, false);
+    guikit::setVisible(c, false);
+}
+
+void popBuild(uintptr_t cp, int panel) {
+    CmpPop p = {};
+    p.panel = panel;
+    p.frame = stripLabel(cp, "LBL_CANTEQUIP", "debug window", &p.frameIdx, false);
+    p.gear = p.frame ? stripLabel(cp, "LBL_CANTEQUIP", "debug gear", &p.gearIdx, false) : 0;
+    bool ok = p.frame && p.gear;
+    for (int i = 0; i < cpop::kRows && ok; ++i) { p.row[i] = stripLabel(cp, "LBL_SLOTNAME", "debug row", &p.rowIdx[i], false); ok = p.row[i] != 0; }
+    if (!ok) { logf("ISF-CMP WARN debug window labels not built for panel %08x: no gear", (unsigned)panel); return; }
+    popStyleFrame(p.frame);
+    popStyleFrame(p.gear);
+    for (int i = 0; i < cpop::kRows; ++i) {
+        guikit::setAlpha(p.row[i], 0.0f); guikit::setFont(p.row[i], "fnt_d16x16"); guikit::setAlign(p.row[i], 9);
+        guikit::setClickable(p.row[i], false); guikit::setVisible(p.row[i], false);
+    }
+    if (!embtex::g_log) embtex::g_log = logf;   // texture create/fill/heal failures reach the ISF log instead of vanishing
+    const bool art = gearbtn::registerArt();   // idempotent, Steam only; the textures resolve a few ticks later (popTick retries the gear fill)
+    if (!art) logf("ISF-CMP debug gear art not registered (non-Steam exe or engine table not ready): the gear shows the text \"i\"");
+    p.built = true;
+    g_pop = p;
+    logf("ISF-CMP debug window built for panel %08x (frame #%d, gear #%d, rows %d)", (unsigned)panel, p.frameIdx, p.gearIdx, cpop::kRows);
+}
+
+void popHide() {
+    if (!g_pop.built) return;
+    guikit::setVisible(g_pop.gear, false);
+    guikit::setVisible(g_pop.frame, false);
+    for (int i = 0; i < cpop::kRows; ++i) { guikit::setVisible(g_pop.row[i], false); g_pop.shown[i][0] = 0; }
+}
+
+// Per HUD frame: place the gear while the compare box is up, toggle on a gear click, draw the window while open.
+void popTick(bool press) {
+    if (!g_pop.built) return;
+    const int panel = g_pop.panel;
+    // g_cmpOnScreen: after the equip screen closes a press on the old gear rect in the world must not toggle the window (peer review 424d430f).
+    // g_cmp.panel == panel: after a switch to the inventory screen g_cmp/g_cmpShown describe the INVENTORY box, so its geometry must not drive
+    // this equip-panel window (the wheel over the inventory description would be eaten).
+    // Off screen only hides (open is kept): the equip rule is "a select within 30 s", so 30 s of reading the window without crossing the list
+    // would otherwise close it for good; it comes back on the next select. Every other reason closes it.
+    const bool offOnly = g_cfg.compareDebug && g_cmpShown && g_cmp.panel == panel && !g_cmpOnScreen;
+    if (!g_cfg.compareDebug || !g_cmpShown || !g_cmpOnScreen || g_cmp.panel != panel || !cmpLive(panel) || !popLive(panel)) {
+        if (g_pop.open && !offOnly) { g_pop.open = false; g_pop.off = 0; }
+        if (popLive(panel)) popHide();
+        return;
+    }
+    int sw = 0, sh = 0;
+    if (!cmpScreen(&sw, &sh)) return;
+    const int sbW = g_cmp.lb ? cpop::gutter(g_cmp.lbW, rd<int>(static_cast<int>(g_cmp.lb), ListClientW, 0)) : 0;   // keep the gear off the scrollbar
+    const cpop::Layout L = cpop::compute(g_cmp.lbX, g_cmp.lbY, g_cmp.lbW, g_cmp.lbH, g_cmp.boxX, g_cmp.boxY, g_cmp.boxW, sh, g_cmp.rowP, sbW);
+    if (!L.ok) { popHide(); g_pop.open = false; return; }
+    embtex::heal();
+    if (!g_pop.gearArt && g_pop.artTries < 600 && ++g_pop.artTries % 30 == 1 && guikit::g_gk.loadImage) {   // the registered gear texture resolves a few ticks after the build
+        if (void* img = guikit::g_gk.loadImage(gearbtn::artName(false))) { guikit::setFill(g_pop.gear, img, nullptr); g_pop.gearArt = true; }
+    }
+    int cx = 0, cy = 0;
+    const bool haveCur = guikit::cursorEngine(&cx, &cy);
+    const bool fg = guikit::g_gk.gameForeground && guikit::g_gk.gameForeground();
+    const bool was = g_pop.open;
+    if (haveCur) g_pop.open = cpop::step(g_pop.open, press, fg, cx, cy, L);
+    if (g_pop.open != was) { g_pop.off = 0; logf("ISF-CMP debug window %s (%u lines)", g_pop.open ? "open" : "closed", g_full.n); }
+    guikit::setRect(g_pop.gear, L.gear.x, L.gear.y, L.gear.w, L.gear.h);
+    guikit::setVisible(g_pop.gear, true);
+    if (g_pop.gearTxt != (g_pop.gearArt ? 2 : 1)) {   // text fallback while the gear art is not available (written on change only)
+        guikit::setText(g_pop.gear, g_pop.gearArt ? "" : "i"); g_pop.gearTxt = g_pop.gearArt ? 2 : 1;
+    }
+    if (!g_pop.open) {
+        guikit::setVisible(g_pop.frame, false);
+        for (int i = 0; i < cpop::kRows; ++i) { guikit::setVisible(g_pop.row[i], false); g_pop.shown[i][0] = 0; }
+        return;
+    }
+    const int win = cpop::window(L.nRows), total = static_cast<int>(g_full.n);
+    const LONG a = InterlockedExchange(&g_popWheel, 0);
+    if (a) { int steps = a / 120; if (!steps) steps = a > 0 ? 1 : -1; cpop::scroll(&g_pop.off, steps, total, win); }
+    g_pop.off = cpop::clampOff(g_pop.off, total, win);
+    guikit::setRect(g_pop.frame, L.frame.x, L.frame.y, L.frame.w, L.frame.h);
+    guikit::setVisible(g_pop.frame, true);
+    guikit::setVisible(g_pop.gear, true);   // keep the gear above the window's frame (clone order: gear after frame)
+    for (int i = 0; i < cpop::kRows; ++i) {
+        if (i >= L.nRows) { guikit::setVisible(g_pop.row[i], false); continue; }
+        char txt[64] = {};
+        if (i == 0) cpop::title(txt, sizeof txt, g_pop.off, total, win);
+        else if (g_pop.off + i - 1 < total) cpop::flatten(g_full.lines[g_pop.off + i - 1], txt, sizeof txt);
+        guikit::setRect(g_pop.row[i], L.row[i].x, L.row[i].y, L.row[i].w, L.row[i].h);
+        if (strcmp(txt, g_pop.shown[i])) { guikit::setText(g_pop.row[i], txt); snprintf(g_pop.shown[i], sizeof g_pop.shown[i], "%s", txt); }
+        guikit::setVisible(g_pop.row[i], txt[0] != 0);
+    }
+}
+
+// gui-input wheel callback (runs inside the window's WM_MOUSEWHEEL): consumes the wheel only while the box is up, scrollable and the cursor (engine px,
+// the same space as the GuiKit extents) is inside it; the frame tick applies the sum.
+int32_t KPATCH_CALL cmpWheelCb(const K2WheelEvent* ev, void*) {
+    if (ev && ev->struct_size >= sizeof(K2WheelEvent) && g_pop.open && g_cmpShown && g_cmpOnScreen && g_cmp.panel == g_pop.panel && g_cmp.lbW > 0 &&   // the open debug window takes the wheel over its area first
+        ev->engine_x >= static_cast<float>(g_cmp.lbX) && ev->engine_x < static_cast<float>(g_cmp.lbX + g_cmp.lbW) &&
+        ev->engine_y >= static_cast<float>(g_cmp.lbY) && ev->engine_y < static_cast<float>(g_cmp.lbY + g_cmp.lbH)) {
+        InterlockedExchangeAdd(&g_popWheel, ev->delta);
+        return 1;
+    }
+    if (!ev || ev->struct_size < sizeof(K2WheelEvent) || !g_cmpShown || !g_cmpOnScreen || !g_full.ok || g_cmp.boxW <= 0) return 0;
+    if (ev->engine_x < static_cast<float>(g_cmp.boxX) || ev->engine_x >= static_cast<float>(g_cmp.boxX + g_cmp.boxW) ||
+        ev->engine_y < static_cast<float>(g_cmp.boxY) || ev->engine_y >= static_cast<float>(g_cmp.boxY + g_cmp.boxH)) return 0;
+    InterlockedExchangeAdd(&g_wheelAccum, ev->delta);
+    return 1;
+}
+
+// Per HUD frame: keep the provider connected, subscribe the wheel (one-shot, retried every 60 frames), apply the accumulated wheel to the scroll state.
+void cmpScrollTick() {
+    g_cmpOnScreen = cmpOnScreen();
+    g_input.poll();
+    if (g_input.connected) {
+        if (!g_wheelSub) {
+            if (++g_wheelTick >= 60) {
+                g_wheelTick = 0;
+                const int32_t tok = g_input.wheel_subscribe(cmpWheelCb, nullptr);
+                if (tok > 0) { g_wheelSub = true; logf("WHEEL-SUB ok token=%d after %u failed tries (compare box scrolls)", static_cast<int>(tok), g_wheelFails); }
+                else if (++g_wheelFails == 1) logf("WHEEL-SUB failed (%d): retrying every 60 frames, the compare box does not scroll until it succeeds", static_cast<int>(tok));
+            }
+        } else (void)g_input.game_hwnd();   // lets the provider re-subclass a recreated game window
+    }
+    const LONG a = InterlockedExchange(&g_wheelAccum, 0);
+    if (!a) return;
+    if (!g_cmpOnScreen || !g_full.ok || !g_cmp.panel || !cmpLive(g_cmp.panel)) return;
+    int steps = a / 120; if (!steps) steps = a > 0 ? 1 : -1;
+    if (cband::scrollStep(&g_scroll, steps, g_full.n ? g_full.n - 1 : 0, CmpWin)) {
+        if (cmpLogOk(LogFull)) logd("ISF-CMP scroll steps=%d full=%d off=%d of %u", steps, g_scroll.full ? 1 : 0, g_scroll.off, g_full.n ? g_full.n - 1 : 0);
+        cmpScrollRedraw(g_cmp.panel);
+    }
 }
 
 // The row argument of the row-select epilogue is the row the engine LEFT (play 2026-11-08: the box always described the previously clicked
@@ -1320,11 +1581,12 @@ void cmpProbeWset(uintptr_t creature, uintptr_t snapR) {
 
 // sl[] = the slot facts READ AT SNAPSHOT TIME: after Switch Weapons the snapshot's right hand is a transient object the engine frees on the next click
 // (play 11-11: the pointer then read as another item, "Disguise"), so later selects reuse these copies instead of re-reading the pointers.
-struct TrueEq { uintptr_t panel = 0, creature = 0, lastViewed = 0; uintptr_t it[7] = {0,0,0,0,0,0,0}; bool valid = false; itemcmp::SlotRead sl[7]; unsigned wset = 0;
-    void reset() { panel = creature = lastViewed = 0; for (auto& p : it) p = 0; valid = false; wset = 0; for (auto& x : sl) x = itemcmp::SlotRead(); } };   // no whole-struct temporary (~9 KB) on the hook stack
+struct TrueEq { uintptr_t panel = 0, creature = 0, lastViewed = 0; uintptr_t it[7] = {0,0,0,0,0,0,0}; bool valid = false; itemcmp::SlotRead sl[7]; unsigned wset = 0; bool retakePending = false;   // retakePending: a programmatic select returned early (no item / deduped); the next select must still retake
+    void reset() { retakePending = false; panel = creature = lastViewed = 0; for (auto& p : it) p = 0; valid = false; wset = 0; for (auto& x : sl) x = itemcmp::SlotRead(); } };   // no whole-struct temporary (~9 KB) on the hook stack
 static TrueEq g_trueEq;   // items equipped when the equip panel opened (the screen previews clicked items on the creature)
 
 void cmpOnSelect(int ebp) {
+    g_cmpSelTick = GetTickCount();
     const int argRow = rd<int>(ebp, F_SelectRowArg), panel = rd<int>(ebp, F_SelectPanel);
     if (panel && g_cmp.panel != panel && g_cmpOther.panel == panel) {   // select on the other panel: bring its box in (never draw into a box of a different panel)
         if (g_cmpShown || g_cmp.shrunk) cmpHide(g_cmp.panel);   // review ISF-REV: the outgoing box must not keep its frame/shrunk list
@@ -1413,6 +1675,7 @@ void cmpOnSelect(int ebp) {
         sin.creature = c68;
         const eqbox::Decision d = eqbox::decide(g_eqState, sin);
 
+        if (prog) g_trueEq.retakePending = true;   // review: an early return below must not lose the programmatic signal (Switch Weapons with no row / deduped)
         if (!d.show) {
             cmpHide(panel);
             return;
@@ -1428,7 +1691,7 @@ void cmpOnSelect(int ebp) {
             // neither the snapshot nor the item we last showed (a real equip/unequip done elsewhere).
             uintptr_t live[7]; itemcmpread::slotItemPtrs(creature, live);
             const bool firstTake = g_trueEq.creature != creature || g_trueEq.panel != static_cast<uintptr_t>(panel);
-            const unsigned wsetNow = smOk ? eqbox::weaponSet(static_cast<uint32_t>(sm)) : g_trueEq.wset;
+            const unsigned wsetNow = smOk ? eqbox::weaponSet(static_cast<uint32_t>(sm)) : (firstTake ? 0u : g_trueEq.wset);
             uintptr_t src[7]; for (int i = 0; i < 7; ++i) src[i] = live[i];
             if (wsetNow == 1) {   // editing the second weapon set: its hands are the compare targets
                 uint32_t inv = 0;
@@ -1448,7 +1711,8 @@ void cmpOnSelect(int ebp) {
                     if (live[i] && itemcmpread::rd(live[i], 0x2D4, &m) && itemcmpread::rd(live[i], itemcmpread::Item_PassivePropCount, &pc) && cmpLogOk(LogProps))
                         logd("ISF-CMP eqmask slot=%d item=%08x item+2d4=%08x passive=%d", i, static_cast<unsigned>(live[i]), static_cast<unsigned>(m), pc);
                 }
-            } else if (prog || wsetNow != g_trueEq.wset) {   // F1/F4: retake, but slots holding the last preview keep the snapshot
+            } else if ((g_trueEq.retakePending || wsetNow != g_trueEq.wset) && (live[0] | live[1] | live[2] | live[3] | live[4] | live[5] | live[6])) {   // F1/F4: retake, but slots holding the last preview keep the snapshot; an all-zero read (unreadable inventory) must not wipe the snapshot
+                g_trueEq.retakePending = false;
                 uintptr_t nit[7]; refill = eqbox::snapRetake(src, g_trueEq.it, g_trueEq.lastViewed, nit);
                 for (int i = 0; i < 7; ++i) g_trueEq.it[i] = nit[i];
                 g_trueEq.wset = wsetNow;
@@ -1513,12 +1777,19 @@ void cmpOnSelect(int ebp) {
             in.viewed.slotMask = eqbox::viewedHandMask(static_cast<uint32_t>(sm));   // second weapon set edits the same hands
         }
         bool eq = false; unsigned mask = 0;
+        in.rawFull = (g_cfg.compareScroll && g_cfg.compareRaw) || g_cfg.compareDebug;   // the debug window lists the raw datapoints too
         in.canEquip = canEquip(static_cast<int>(creature), static_cast<int>(viewed), &eq, &mask);   // unknown => true
         if (isEquip && creature && cmpLogOk(LogFacts)) {   // discriminator (review): is the live slot written by the engine preview, by canEquip above, or is the panel array the truth?
             uintptr_t post[7]; itemcmpread::slotItemPtrs(creature, post);
             int pr = 0; saferead::readAt<int>(5, static_cast<uintptr_t>(g_cmp.panel), 0x509c + 4, &pr);
             logd("ISF-CMP equip post R=%08x snapR=%08x panelRaw=%08x viewed=%08x", (unsigned)post[0], (unsigned)g_trueEq.it[0], (unsigned)pr, (unsigned)viewed);
         }
+        { int sw0 = 0, sh0 = 0;   // measured two-column packing: same text context as cmpDraw; linePx is 4 px tighter than the draw width (cmpDraw's right cell is textPx+4 wide, the measure is textPx+1, +1 each side), so the left cell never exceeds its draw budget and a packed line is drawn uncut
+          if (g_cmp.have && cmpScreen(&sw0, &sh0)) {
+              static textfit::TextCtx mctx; mctx = { sh0 / 600.0f, 1.03f, 1.0f };
+              in.measure = cmpMeasure; in.measureCtx = &mctx;
+              in.linePx = g_cmp.lbW - 2 * (6 * sh0 / 600) - 8 - 4; in.gapPx = 14 * sh0 / 600; in.maxCells = g_cmp.extra ? 4u : 2u;
+          } else { in.measure = nullptr; in.measureCtx = nullptr; in.linePx = in.gapPx = 0; } }
         itemcmp::compare(in, &out);   // hides only when a NEEDED slot is Unreadable
     }
     const bool show = cband::shouldShow(true, creature, isEquip ? (rawId & ~0x80000000u) : rawId, factsOk, out.nBand) && out.nBlock > 0;
@@ -1547,6 +1818,17 @@ void cmpOnSelect(int ebp) {
         }
     }
     g_want.show = g_cmpShown; g_want.geoRows = geoRows; g_want.n = nDisp; g_want.panel = panel; g_want.sel = rawId; g_want.redo = 4;
+    {   // scroll view data of this select (the resting view is what was just drawn)
+        bool packed = false; for (unsigned i = 0; i < out.nBlock; ++i) if (strchr(out.block[i], itemcmp::kPairSep)) packed = true;
+        g_scroll = cband::Scroll();
+        g_full.n = out.nFull; g_full.ok = g_cmpShown && g_cfg.compareScroll && cband::scrollable(out.nFull, out.nBlock, packed);
+        memcpy(g_full.lines, out.full, sizeof g_full.lines); snprintf(g_full.viewed, sizeof g_full.viewed, "%s", out.viewed);
+        g_rest.n = nDisp; g_rest.geoRows = geoRows; memcpy(g_rest.block, disp, sizeof g_rest.block); snprintf(g_rest.hdr, sizeof g_rest.hdr, "%s", dispHdr);
+        if (g_full.ok && cmpLogOk(LogFull)) {   // everything the comparison knows, one line per row (what to condense is decided from this)
+            logd("ISF-CMP full sel=%08x n=%u (box shows %u)", rawId, out.nFull, out.nBlock);
+            for (unsigned i = 0; i < out.nFull; ++i) logd("ISF-CMP full[%02u] %s", i, out.full[i]);
+        }
+    }
     for (unsigned i = 0; i < g_want.n; ++i) { strncpy(g_want.block[i], disp[i], 63); g_want.block[i][63] = 0; }
     strncpy(g_want.hdr, dispHdr, 63); g_want.hdr[63] = 0;
     if (cmpLogOk(LogFacts)) {   // full picture per select: what was viewed, what is equipped, every box line (diagnoses stale/mismatched boxes)
@@ -1651,6 +1933,7 @@ void KPATCH_CALL onPanelBuild(const K2HudContext* ctx, void*) {
     if (g_cmp.panel && g_cmp.panel != ctx->panel) g_cmpOther = g_cmp;   // keep the other panel's box (it is swapped back in on that panel's select)
     else if (g_cmpOther.panel == ctx->panel) g_cmpOther = CmpBox{};      // same panel rebuilt: its old box is stale
     g_want.redo = 0; g_want.show = false;   // review ISF-REV: a pending catch-up must not draw into the new box
+    if (isEquip) g_pop = CmpPop{};   // the debug window's clones belong to the old equip panel build
     g_cmp = {}; g_cmpKeyValid = false; g_cmpShown = false; eqprobe::g_cre = 0; g_trueEq.reset();   // new panel: the populate-time creature belongs to the old one
     for (auto& n : g_cmpLogLines) n = 0;   // each new compare panel gets its own compare log budget (CmpLogCap unchanged)
     if (g_cfg.compare) {
@@ -1675,6 +1958,13 @@ void KPATCH_CALL onPanelBuild(const K2HudContext* ctx, void*) {
             b.name[i] = stripLabel(cp, rowTag, "compare name", &b.nameIdx[i], false);
             b.val[i] = b.name[i] ? stripLabel(cp, rowTag, "compare value", &b.valIdx[i], false) : 0;
             ok = b.name[i] && b.val[i];
+        }
+        if (ok) {   // optional cells 3 and 4: all twelve or none (one failed clone turns the extras off, lines then pack two cells at most)
+            bool ex = true;
+            for (int i = 0; i < CmpRows && ex; ++i)
+                for (int k = 0; k < 2 && ex; ++k) { b.xc[i][k] = stripLabel(cp, rowTag, "compare cell", &b.xcIdx[i][k], false); ex = b.xc[i][k] != 0; }
+            b.extra = ex;
+            if (!ex) logf("ISF-CMP WARN extra cell labels not built for panel %08x: packed lines hold two cells", (unsigned)ctx->panel);
         }
         if (ok) {
             if (b.frame) guikit::setText(b.frame, "");   // frame only, no caption
@@ -1705,9 +1995,10 @@ void KPATCH_CALL onPanelBuild(const K2HudContext* ctx, void*) {
                 if (!b.credMoved && b.credCap) { guikit::setText(b.credCap, ""); guikit::setVisible(b.credCap, false); }   // layout differs: vanilla credits row stays untouched
             }
             for (int i = 0; i < CmpRows; ++i)
-                for (uintptr_t c : {b.name[i], b.val[i]}) { guikit::setAlpha(c, 0.0f); guikit::setFont(c, "fnt_d16x16"); guikit::setAlign(c, 9); guikit::setClickable(c, false); guikit::setVisible(c, false); }
+                for (uintptr_t c : {b.name[i], b.val[i], b.extra ? b.xc[i][0] : b.name[i], b.extra ? b.xc[i][1] : b.val[i]}) { guikit::setAlpha(c, 0.0f); guikit::setFont(c, "fnt_d16x16"); guikit::setAlign(c, 9); guikit::setClickable(c, false); guikit::setVisible(c, false); }
             if (b.hdr) { guikit::setFont(b.hdr, "fnt_d16x16"); guikit::setAlign(b.hdr, 9); guikit::setClickable(b.hdr, false); guikit::setVisible(b.hdr, false); }
             g_cmp = b;
+            if (isEquip && g_cfg.compareDebug) popBuild(cp, ctx->panel);   // after the box clones: the window draws on top
             logf("ISF-CMP box built for panel %08x (frame #%d, rows #%d..#%d)", (unsigned)ctx->panel, b.frame ? b.frameIdx : -1, b.nameIdx[0], b.valIdx[CmpRows - 1]);
         } else logf("ISF-CMP WARN box labels not built for panel %08x, compare box off", (unsigned)ctx->panel);
     }
@@ -1790,6 +2081,8 @@ guikit::ClickEdge g_clickEdge;
 void KPATCH_CALL onStripFrame(const K2HudContext*, void*) {
     const bool press = guikit::clickEdge(g_clickEdge);   // every frame, so the edge state tracks the button
     cmpCatchUp();   // before the strip early-returns: runs on every frame while a select is pending
+    cmpScrollTick();
+    popTick(press);
     if (!g_strip.panel || !g_cfg.strip || !stripLive(g_strip.panel)) { g_hoverPrev = -1; return; }
     int cx = 0, cy = 0;
     if (!guikit::cursorEngine(&cx, &cy)) return;
@@ -2015,7 +2308,7 @@ extern "C" void __cdecl SortFilterRowSelect(int ebp) {
 extern "C" void __cdecl KPatchInit(const KPatchApi* api) {
     KpLog_Init(api);
     if (KpLog_HasCore()) {
-        logf("inventory-sort-filter 0.9.0-dev loaded (KpLog core); pid=%lu", (unsigned long)GetCurrentProcessId());
+        logf("inventory-sort-filter 0.9.1-dev loaded (KpLog core); pid=%lu", (unsigned long)GetCurrentProcessId());
         logf("ini path: %s", IniName);
         loadIni(true);
     }
@@ -2026,6 +2319,8 @@ extern "C" void __cdecl KPatchInit(const KPatchApi* api) {
     g_hud.add(K2HUD_PANEL_BUILD, 300, onPanelBuild);
     g_hud.add(K2HUD_FRAME, 310, onStripFrame);   // strip hover sound + clicks (0.7.0-dev)
     g_hud.connect();
+    g_input.init(api, "inventory-sort-filter");
+    g_input.connect();   // gui-input is optional and may load later: cmpScrollTick polls
 }
 
 // Keeps the previous session as <log>.1 (one previous, replaced each time), like the other KpLog mods. Runs at attach before the first logf.
@@ -2100,7 +2395,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         char cwd[MAX_PATH] = "?"; GetCurrentDirectoryA(MAX_PATH, cwd);
         rotateFallbackLog(cwd);
-        logf("inventory-sort-filter 0.9.0-dev loaded; cwd=%s pid=%lu", cwd, (unsigned long)GetCurrentProcessId());
+        logf("inventory-sort-filter 0.9.1-dev loaded; cwd=%s pid=%lu", cwd, (unsigned long)GetCurrentProcessId());
         // Bare names go to the Windows directory (Wine: C:\\windows), so anchor the INI to the game folder.
         if (GetCurrentDirectoryA(MAX_PATH, cwd) > 0) snprintf(IniName, sizeof IniName, "%s\\inventory_sort_filter.ini", cwd);
         logf("ini path: %s", IniName);

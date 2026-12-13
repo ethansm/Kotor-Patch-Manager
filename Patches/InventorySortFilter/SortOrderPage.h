@@ -114,6 +114,36 @@ section = "Inventory"
 key = "compare"
 
 [[row]]
+id = "compare_scroll"
+kind = "toggle"
+label = "Scroll the compare box"
+desc = "Mouse wheel over the compare box lists every row, one per line. Needs gui-input."
+default = 1
+ini = "inventory_sort_filter.ini"
+section = "Inventory"
+key = "compare_scroll"
+
+[[row]]
+id = "compare_raw"
+kind = "toggle"
+label = "Raw data in the scroll view"
+desc = "The scroll view also lists every raw datapoint of both items, packed. Debugging."
+default = 0
+ini = "inventory_sort_filter.ini"
+section = "Inventory"
+key = "compare_raw"
+
+[[row]]
+id = "compare_debug"
+kind = "toggle"
+label = "Compare debug window"
+desc = "A gear by the compare box opens a window listing every row and raw datapoint. Debugging."
+default = 0
+ini = "inventory_sort_filter.ini"
+section = "Inventory"
+key = "compare_debug"
+
+[[row]]
 id = "log_level"
 kind = "list"
 label = "Debug logging"

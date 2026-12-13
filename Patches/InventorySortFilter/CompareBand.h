@@ -39,14 +39,54 @@ enum RowKind { RK_Plain = 0, RK_Header = 1, RK_Up = 2, RK_Down = 3, RK_Dim = 4 }
 
 // Index where the value column starts for a "<name> <from> -> <to> (...)" row (the space after the name is skipped), or 0 = no split
 // (single label). The value starts at the first space-separated token that begins with a digit, "none" or "--" and lies before " -> ".
-inline unsigned splitName(const char* t) {
+// Two-cell line "<left>\x1f<right>" (ItemCompare.h kPairSep, pinned equal by a static_assert in InventorySortFilter.cpp): index of the
+// separator, or 0 = not a pair. Left cell is drawn left-aligned, right cell right-aligned.
+constexpr char kPairSep = '\x1f';
+inline unsigned pairAt(const char* t) {
     if (!t) return 0;
+    const char* p = strchr(t, kPairSep);
+    return p && p != t ? static_cast<unsigned>(p - t) : 0;
+}
+
+// Cells of a packed line: fills start[c]/len[c] (up to maxCells), returns the count (1 = a plain line, 0 = null/empty).
+inline unsigned splitCells(const char* t, unsigned* start, unsigned* len, unsigned maxCells) {
+    if (!t || !t[0] || !maxCells) return 0;
+    unsigned n = 0, b = 0;
+    for (unsigned i = 0;; ++i) {
+        if (t[i] == kPairSep || t[i] == 0) {
+            if (n < maxCells) { start[n] = b; len[n] = i - b; ++n; }
+            if (t[i] == 0) break;
+            b = i + 1;
+        }
+    }
+    return n;
+}
+
+// Even spacing for n cells of draw widths d[], across span: the first cell flush left, the last flush right, equal gaps between (the leftover
+// pixels of the integer division go to the last gap). Returns the gap. Cells that do not fit are laid end to end with gap 0 (the caller cuts).
+inline int flowOffsets(const int* d, unsigned n, int span, int* off) {
+    if (!n) return 0;
+    off[0] = 0;
+    if (n == 1) return 0;
+    int total = 0; for (unsigned i = 0; i < n; ++i) total += d[i];
+    int gap = (span - total) / static_cast<int>(n - 1); if (gap < 0) gap = 0;
+    for (unsigned i = 1; i < n; ++i) off[i] = off[i - 1] + d[i - 1] + gap;
+    const int lastFlush = span - d[n - 1];
+    if (lastFlush > off[n - 1]) off[n - 1] = lastFlush;
+    return gap;
+}
+
+inline unsigned splitName(const char* t) {
+    if (!t || pairAt(t)) return 0;
     const char* arrow = strstr(t, " -> ");
     if (!arrow) return 0;
+    const char* to = arrow + 4;
+    if (*to == '+' || *to == '-') ++to;
+    const bool toNum = *to >= '0' && *to <= '9';   // "Save: Fort 1 -> 2 (+1)": a bare-number "to" value splits even after a colon
     for (const char* p = t; p < arrow; ++p) {
         if (*p != ' ' || p == t) continue;
         const char c = p[1];
-        if (memchr(t, ':', static_cast<size_t>(p - t))) return 0;   // "Changed: Regen 1 -> Regen 2": prop rows carry a kind prefix and are one label (review r03 F1)
+        if (!toNum && memchr(t, ':', static_cast<size_t>(p - t))) return 0;   // "Changed: Regen 1 -> Regen 2": prop rows carry a kind prefix and are one label (review r03 F1)
         if ((c >= '0' && c <= '9') || !strncmp(p + 1, "none", 4) || !strncmp(p + 1, "--", 2)) return static_cast<unsigned>(p + 1 - t);
     }
     return 0;
@@ -110,6 +150,22 @@ inline unsigned displayLines(const char (*in)[64], unsigned n, char (*out)[64], 
     for (unsigned i = 0; i < n && no < maxOut; ++i) snprintf(out[no++], 64, "%s", startsVs(in[i]) ? in[i] + 3 : in[i]);
     return no;
 }
+
+// Scroll view of the compare box. The condensed block is the resting view; the wheel over the box enters the full view (every row on its own
+// line, `window` body rows at a time) and walks it. Up past the first row leaves it. steps: + = wheel up (toward the top), - = wheel down.
+struct Scroll { bool full = false; int off = 0; };
+inline int scrollMaxOff(unsigned nBody, unsigned window) { return nBody > window ? static_cast<int>(nBody - window) : 0; }
+// True when the state changed (the box must be redrawn).
+inline bool scrollStep(Scroll* s, int steps, unsigned nBody, unsigned window) {
+    const Scroll before = *s;
+    const int mx = scrollMaxOff(nBody, window);
+    for (; steps < 0; ++steps) { if (!s->full) { s->full = true; s->off = 0; } else if (s->off < mx) ++s->off; }
+    for (; steps > 0; --steps) { if (s->full) { if (s->off > 0) --s->off; else s->full = false; } }
+    if (s->off > mx) s->off = mx;
+    return s->full != before.full || s->off != before.off;
+}
+// A select is scrollable when the full view shows something the resting block does not: more lines, or any packed line.
+inline bool scrollable(unsigned nFull, unsigned nBlock, bool anyPacked) { return nFull > 0 && (nFull != nBlock || anyPacked); }
 
 // Name column width: widest split name (px, already padded) capped at cap; none measured -> cap.
 inline int nameColumnW(const int* w, unsigned n, int cap) {

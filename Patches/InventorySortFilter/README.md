@@ -1,6 +1,6 @@
 # Inventory Sort & Filter
 
-> **STATUS** Track: SHIPPABLE. Version 0.9.0-dev (matches manifest.toml).
+> **STATUS** Track: SHIPPABLE. Version 0.9.1-dev (matches manifest.toml).
 > **What it does / explores:** Sorts the backpack (category, base item, name, or vanilla order), tints items the shown character cannot equip, adds New / Can Equip / Upgradeable filters, a clickable filter strip, a mod-config page and an equip-compare band under the item description.
 > **Requires:** Steam/Aspyr kotor2 (supported hash in manifest.toml), KPM, `hud-host` providing `k2.hud@1`. Optional: mod-config 0.2.0+ for the config page.
 > **Known limits:** Equip compare band is on by default (`compare=1`); its coverage verdict is still open. Category divider rows and v2/v3 UX are not built. **Testing:** live-tested on Steam; most of the strip, filter and compare features still need an in-game check.
@@ -11,7 +11,7 @@
 - Tint: items the shown character cannot equip get the red-orange "cannot use" colours.
 - Filter cycle: re-click the active All tab to cycle All -> New -> Can Equip -> Upgradeable -> All. Controller bumpers cycle the same way.
 - Strip: own status line above the item list (filter state, sort order, "N of M shown"), clickable. Turned off with `strip=0`.
-- Equip compare band under the item description.
+- Equip compare band under the item description. In 0.9.1-dev armor Defense Bonus folds into Base Defense with one compare tail row, and a compare debug popup shows the packed-cell layout.
 - Config page: Options > Mod Configuration > Inventory Sort & Filter.
 
 ## Configuration (inventory_sort_filter.ini)

@@ -1,8 +1,8 @@
 // ItemCompare.h -- pure (engine-free, heap-free, STL-free) equip-compare formatter: stat deltas, band A (2 x 30 chars) and the equip block.
 // Single shared header in Common.
-// Row templates: .claude/waves/ISF-EQBOX-2/u09.md. Spec background: .claude/research/equip_compare/phase2/SPEC.md.
+// Row templates and spec background are in the project workspace.
 // Sides: PropDiff A = EQUIPPED item, B = VIEWED item. Numeric deltas read "(+N)"/"(-N)" (since 783d3698); whether the engine recolors the +/- in game is unverified.
-// Contract: every band and block row is <= 30 chars. Names are read bounded. PropRow::text must be NUL-terminated (ItemPropDiff.h strcmp).
+// Contract: every band row is <= 30 chars; a block row is <= 48 chars, except a packed two-cell line (kPairSep) which is <= 62 and sized by the measure. Names are read bounded. PropRow::text must be NUL-terminated (ItemPropDiff.h strcmp).
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
@@ -17,8 +17,12 @@
 namespace itemcmp {
 
 constexpr unsigned kBlockMaxLines = 6;   // block lines including the header
+constexpr unsigned kFullMax = 80;        // lines of the full scroll view (CompareOut.full): header + every row, nothing packed or cut
 constexpr unsigned kRowW = 30;           // band rows (CompareOut.band is char[2][32]), in chars (u09 budget)
 constexpr unsigned kBlockW = 48;         // block rows (char[64]); the pixel fit in cmpDraw is the final cut
+constexpr unsigned kCellW = 23;          // a block line can hold two cells of <= 23 chars, joined by kPairSep (48 = 23 + sep + 23 + 1 spare)
+constexpr char kPairSep = '\x1f';        // cell separator of a packed block line "<c0>\x1f<c1>[\x1f<c2>[\x1f<c3>]]": the box draws c0 flush left, the last cell flush right, the rest evenly spaced
+constexpr unsigned kMaxCells = 4;         // cells per packed line (the box owns one label per cell)
 constexpr int kUnk = -1000;              // numeric sentinel: a failed read (a readable zero is a real value)
 
 // Value bounds. A value outside its bound is treated as unknown (or as "no row"), never printed, so every row fits kRowW.
@@ -62,6 +66,12 @@ struct CompareInput {
     ItemFacts viewed;
     SlotRead right, left, armor, head, gauntlet, implant, belt;
     bool canEquip = true;
+    // Optional pixel measure for two-column packing (the box passes textfit::textPx at its scale). null = char rule: both cells <= kCellW chars.
+    // With a measure, two cells share a line when measure(a) + gapPx + measure(b) <= linePx. Same inputs -> same packing (pure, no engine reads).
+    int (*measure)(void* ctx, const char* text) = nullptr; void* measureCtx = nullptr;
+    int linePx = 0, gapPx = 0;   // usable line width and the least gap between two neighbouring cells, in the measure's unit
+    bool rawFull = false;        // append the raw datapoints of the viewed and every compared item to CompareOut.full (the scroll view's raw section)
+    unsigned maxCells = 2;       // cells per packed line the draw side can show (2 = name/value labels only, up to kMaxCells with the extra labels); without a measure always 2
 };
 
 struct CompareOut {
@@ -69,6 +79,8 @@ struct CompareOut {
     unsigned nBand = 0;
     char block[kBlockMaxLines][64] = {};
     unsigned nBlock = 0;
+    char full[kFullMax][64] = {};   // single-slot compare only: header, Can't equip, stat rows, EVERY prop row on its own line, Requires, Frees, not-compared (the scroll view)
+    unsigned nFull = 0;
     char viewed[64] = {};       // the viewed item's name (the title row of the box is built from it)
     unsigned why = kWhyOther;   // CompareWhy; defaults to other so a path that forgets to set it never reads as ok
 };
@@ -265,10 +277,27 @@ inline void tokDex(char* d, unsigned sz, int x) {
     else snprintf(d, sz, "%d", x);
 }
 
-inline void addArmor(Row* rows, unsigned& n, const ItemFacts& v, const SlotRead& s) {
-    const int vac = acOf(v.baseAC), vdx = dexOf(v.maxDex);
+// Armor fold (ISF Phase D): the plain Defense Bonus prop (itempropdef row 1 "Armor"; rows 2-4 are conditional vs alignment/damage/race and
+// stay prop rows) is summed into Base Defense. The fold is all-or-nothing: false when a side dropped props, holds more than PROP_DIFF_MAX,
+// or a row-1 prop has no readable number (then the prop rows stay and Base Defense is the base value only).
+constexpr uint16_t kPropAcBonus = 1;
+inline bool acBonusSum(const PropRow* p, unsigned n, unsigned dropped, int* sum) {
+    *sum = 0;
+    if (dropped || n > PROP_DIFF_MAX) return false;
+    for (unsigned i = 0; i < n; i++) {
+        if (p[i].type != kPropAcBonus) continue;
+        int64_t x = 0;
+        if (!pdLeadNum(p[i].text, sizeof p[i].text, &x) || x < 0 || x > kAcMax) return false;
+        *sum += (int)x;
+    }
+    return *sum <= kAcMax;
+}
+
+// vBonus/eBonus: folded Defense Bonus totals (0 = no fold); a sum past kAcMax reads as unknown.
+inline void addArmor(Row* rows, unsigned& n, const ItemFacts& v, const SlotRead& s, int vBonus = 0, int eBonus = 0) {
+    const int vac = acOf(v.baseAC == kUnk ? kUnk : v.baseAC + vBonus), vdx = dexOf(v.maxDex);
     int eac = 0, edx = -1;                            // empty slot: no defense, no cap
-    if (s.state != SlotState::Empty) { eac = acOf(s.item.baseAC); edx = dexOf(s.item.maxDex); }
+    if (s.state != SlotState::Empty) { eac = acOf(s.item.baseAC == kUnk ? kUnk : s.item.baseAC + eBonus); edx = dexOf(s.item.maxDex); }
     char t[96], es[24], vs[24], ds[24];
     if (!(vac == kUnk && eac == kUnk)) {
         const bool vk = vac != kUnk, ek = eac != kUnk, both = vk && ek, eq = both && vac == eac;
@@ -447,9 +476,18 @@ inline void compare(const CompareInput& in, CompareOut* out) {
     const bool armorKind = single && !hand && tg[0].bit == 0x2;
 
     PropDiff pd; memset(&pd, 0, sizeof pd);
+    bool acFold = false;   // Defense Bonus props folded into Base Defense: their prop rows are skipped below
     if (single) {
         if (weaponKind) { addDamage(rows, nr, v, *src); addCrit(rows, nr, v, *src); }
-        else if (armorKind) addArmor(rows, nr, v, *src);
+        else if (armorKind) {
+            int vb = 0, eb = 0;
+            const bool eItem = src->state == SlotState::Item;
+            acFold = v.baseAC != kUnk && (!eItem || src->item.baseAC != kUnk)
+                && acBonusSum(v.props, v.nProps, v.dropped, &vb)
+                && (!eItem || acBonusSum(src->item.props, src->item.nProps, src->item.dropped, &eb))
+                && v.baseAC + vb <= kAcMax && (!eItem || src->item.baseAC + eb <= kAcMax);
+            if (acFold) addArmor(rows, nr, v, *src, vb, eb); else addArmor(rows, nr, v, *src);
+        }
     }
     unsigned nStat = nr;
     // Equip prerequisites (itempropdef rows 43 alignment, 44 class, 45 racial, 52 special walk, 57 feat, 60 gender, 61 subrace, 62 PC,
@@ -465,8 +503,8 @@ inline void compare(const CompareInput& in, CompareOut* out) {
         const unsigned vN = v.nProps > PROP_DIFF_MAX ? PROP_DIFF_MAX : v.nProps;
         PropRow eR[PROP_DIFF_MAX] = {}, vR[PROP_DIFF_MAX] = {};
         unsigned eRn = 0, vRn = 0;
-        for (unsigned i = 0; i < eN; i++) { if (eP[i].type == 28) continue; if (isPrereqType(eP[i].type)) eR[eRn++] = eP[i]; else eK[eKn++] = eP[i]; }   // Keen (28) lives in the Crit Range row; as a prop row it only showed when it sat inside the 16-row window
-        for (unsigned i = 0; i < vN; i++) { if (v.props[i].type == 28) continue; if (isPrereqType(v.props[i].type)) vR[vRn++] = v.props[i]; else vK[vKn++] = v.props[i]; }
+        for (unsigned i = 0; i < eN; i++) { if (eP[i].type == 28 || (acFold && eP[i].type == kPropAcBonus)) continue; if (isPrereqType(eP[i].type)) eR[eRn++] = eP[i]; else eK[eKn++] = eP[i]; }   // Keen (28) lives in the Crit Range row; as a prop row it only showed when it sat inside the 16-row window
+        for (unsigned i = 0; i < vN; i++) { if (v.props[i].type == 28 || (acFold && v.props[i].type == kPropAcBonus)) continue; if (isPrereqType(v.props[i].type)) vR[vRn++] = v.props[i]; else vK[vKn++] = v.props[i]; }
         reqDiffer = prereqDiffer(eR, eRn, vR, vRn);
         if (reqDiffer) {   // block: "Requires: <equipped> vs <selected>" (equipped first, "none" for a side with no prerequisite)
             char vs[96] = "", es[96] = "";
@@ -534,45 +572,131 @@ inline void compare(const CompareInput& in, CompareOut* out) {
     // block body lines: stat rows (k 0), then every prop row (k 1 Changed, 2 Gained, 3 Lost). The overflow tail is cut
     // below against the line budget L (u09 rows 21-22), so no band is pre-compressed here.
     // w = rows the line stands for, so a kind-named tail can sum hidden rows per kind.
-    struct Line { char t[64]; unsigned w; unsigned k; };
+    struct Line { char t[64]; unsigned w; unsigned k[kMaxCells]; };   // w = cells on the line (1 = plain), k[c] = kind of cell c
         Line body[kRowMax + 4]; unsigned nb = 0;
-    for (unsigned i = 0; i < nStat; i++) { fit(body[nb].t, 64, rows[i].k, kBlockW); body[nb].w = 1; body[nb++].k = 0; }
+    for (unsigned i = 0; i < nStat; i++) { fit(body[nb].t, 64, rows[i].k, kBlockW); body[nb].w = 1; body[nb++].k[0] = 0; }
     const unsigned bandN[3] = { pd.nChanged, pd.nGained, pd.nLost };
     unsigned at = propStart;
     for (unsigned b = 0; b < 3; b++) {
         const unsigned kind = b + 1;
         const unsigned cnt = at + bandN[b] <= nr ? bandN[b] : nr - at;
-        for (unsigned i = 0; i < cnt; i++) { fit(body[nb].t, 64, rows[at + i].k, kBlockW); body[nb].w = 1; body[nb++].k = kind; }
+        for (unsigned i = 0; i < cnt; i++) { fit(body[nb].t, 64, rows[at + i].k, kBlockW); body[nb].w = 1; body[nb++].k[0] = kind; }
         at += cnt;
     }
-    if (reqRow) { fit(body[nb].t, 64, rows[nr - 1].k, kBlockW); body[nb].w = 1; body[nb++].k = 0; }   // after the three kinds: plain, not counted in a tail
+    if (reqRow) { fit(body[nb].t, 64, rows[nr - 1].k, kBlockW); body[nb].w = 1; body[nb++].k[0] = 0; }   // after the three kinds: plain, not counted in a tail
 
     // assemble block: every line goes through push(), which caps the count and the width
     unsigned nl = 0;
-    auto push = [&](const char* s) { if (nl < kBlockMaxLines) fit(out->block[nl++], 64, s, kBlockW); };
+    auto push = [&](const char* s) {
+        if (nl >= kBlockMaxLines) return;
+        if (strchr(s, kPairSep)) snprintf(out->block[nl++], 64, "%s", s);   // a packed line is cut by neither width: the pair test already sized it
+        else fit(out->block[nl++], 64, s, kBlockW);
+    };
     for (unsigned i = 0; i < nt; i++) {
         char h[96];
         if (single && hand) headerOf(h, sizeof h, handSlot, handSrc, kBlockW);
         else headerOf(h, sizeof h, tg[i].name, *tg[i].sr, kBlockW);
         push(h);
     }
-    // D6 priority: header, Can't equip, stat rows (never hidden), prop lines, then Frees Left Hand and "N props not compared".
+    // D6 priority: header, Can't equip, stat rows (never hidden), prop lines, then Frees Left Hand and "N props not compared"
+    // (on overflow that count rides on the one tail row: "3 more changed, 2 not compared").
     if (single) {
-        const unsigned nbP = nb - (reqRow ? 1u : 0u);   // the Requires row is a fixed line (review ISF-REV: it used to sit in the prop tail and vanish when props overflowed)
+        unsigned nbP = nb - (reqRow ? 1u : 0u);   // the Requires row is a fixed line (review ISF-REV: it used to sit in the prop tail and vanish when props overflowed)
         const unsigned fixed = 1 + (in.canEquip ? 0u : 1u) + nStat + (reqRow ? 1u : 0u) + (notCmp ? 1u : 0u);
         if (!in.canEquip) push("Can't equip this");
         for (unsigned i = 0; i < nStat; i++) push(body[i].t);
         const unsigned L = fixed < kBlockMaxLines ? kBlockMaxLines - fixed : 0;   // prop lines that fit
+        {   // the scroll view: same rows as the block would hold with unlimited lines, one per line (taken before the packing below changes body[])
+            unsigned nf = 0;
+            auto pf = [&](const char* s) { if (nf < kFullMax) fit(out->full[nf++], 64, s, kBlockW); };
+            pf(out->block[0]);
+            if (!in.canEquip) pf("Can't equip this");
+            for (unsigned i = 0; i < nbP; i++) pf(body[i].t);
+            if (reqRow) pf(body[nbP].t);
+            if (frees[0]) pf(frees);
+            if (notCmp) { char t[40]; if (notCmp == 1) snprintf(t, sizeof t, "1 prop not compared"); else snprintf(t, sizeof t, "%u props not compared", notCmp); pf(t); }
+            if (in.rawFull) {   // raw section: every datapoint of the viewed item and each compared item, props packed into cells (same width rules as the block)
+                auto raw = [&](const char* label, const ItemFacts& f) {
+                    char h[64]; snprintf(h, sizeof h, "Raw %s", label); if (nf < kFullMax) fit(out->full[nf++], 64, h, kBlockW);
+                    char fl[64]; int n = 0;
+                    n += snprintf(fl + n, sizeof fl - n, "%s", f.name[0] ? f.name : "(unnamed)");
+                    if (f.numDice != kUnk && f.die != kUnk && n < 40) n += snprintf(fl + n, sizeof fl - n, " %dd%d", f.numDice, f.die);
+                    if (f.critThreat != kUnk && f.critMult != kUnk && n < 40) n += snprintf(fl + n, sizeof fl - n, " crit %d/x%d", f.critThreat, f.critMult);
+                    if (f.baseAC != kUnk && n < 40) n += snprintf(fl + n, sizeof fl - n, " AC%d", f.baseAC);
+                    if (f.maxDex != kUnk && n < 40) n += snprintf(fl + n, sizeof fl - n, " dex%d", f.maxDex);
+                    if (f.keen && n < 40) n += snprintf(fl + n, sizeof fl - n, " keen");
+                    if (n < 40) snprintf(fl + n, sizeof fl - n, " m%x", f.slotMask);
+                    if (nf < kFullMax) fit(out->full[nf++], 64, fl, kBlockW);
+                    const unsigned cap = in.measure ? (in.maxCells < 2 ? 2u : (in.maxCells > kMaxCells ? kMaxCells : in.maxCells)) : 2u;
+                    char lbl[PROP_DIFF_MAX][24];   // a label miss has no text: show the raw key instead of a blank row
+                    for (unsigned i = 0; i < f.nProps; i++) snprintf(lbl[i], sizeof lbl[i], "?%u/%u cv%u", f.props[i].type, f.props[i].subtype, f.props[i].costValue);
+                    auto ptext = [&](unsigned i) -> const char* { return f.props[i].text[0] ? f.props[i].text : lbl[i]; };
+                    for (unsigned i = 0; i < f.nProps && nf < kFullMax; ) {
+                        char line[64]; snprintf(line, sizeof line, "%s", ptext(i)); ++i;
+                        size_t len = strlen(line); unsigned cells = 1; int sumW = in.measure ? in.measure(in.measureCtx, line) : 0;
+                        while (i < f.nProps && cells < cap) {
+                            const char* nx = ptext(i); const size_t ln = strlen(nx);
+                            if (len + 1 + ln > 62) break;
+                            if (in.measure) { const int wn = in.measure(in.measureCtx, nx); if (sumW <= 0 || wn <= 0 || sumW + in.gapPx + wn > in.linePx) break; sumW += in.gapPx + wn; }
+                            else if (len > kCellW || ln > kCellW) break;
+                            snprintf(line + len, sizeof line - len, "%c%s", kPairSep, nx); len += 1 + ln; ++cells; ++i;
+                        }
+                        if (cells == 1) fit(out->full[nf++], 64, line, kBlockW); else snprintf(out->full[nf++], 64, "%s", line);
+                    }
+                    if (f.dropped && nf < kFullMax) { char t[40]; snprintf(t, sizeof t, "%u props not read", f.dropped); fit(out->full[nf++], 64, t, kBlockW); }
+                };
+                raw("viewed", in.viewed);
+                for (unsigned i = 0; i < nt; i++) if (tg[i].sr->state == SlotState::Item) raw(tg[i].name, tg[i].sr->item);
+            }
+            out->nFull = nf;
+        }
+        // Flowing packing, only when the prop lines overflow: following lines are appended to a line as extra cells while the measured widths fit
+        // (sum of cell widths + gapPx between cells <= linePx, at most maxCells cells, 62 chars), earliest line first, and only until the units fit
+        // the available lines. A greedy left-to-right pass appends as many lines as any order could. Lines that do not fit stay full width and are
+        // never cut, so nothing is dropped that fit before. Without a measure: char rule, two cells of <= kCellW chars.
+        if (nbP - nStat > L) {
+            const unsigned cap = in.measure ? (in.maxCells < 2 ? 2u : (in.maxCells > kMaxCells ? kMaxCells : in.maxCells)) : 2u;
+            Line merged[kRowMax + 4]; unsigned nm = 0, left = nbP - nStat;
+            for (unsigned i = nStat; i < nbP; ) {
+                Line u = body[i]; ++i;
+                if (left > L) {
+                    int sumW = in.measure ? in.measure(in.measureCtx, u.t) : 0;
+                    size_t len = strlen(u.t);
+                    bool first = sumW > 0 || !in.measure;
+                    while (first && left > L && i < nbP && u.w < cap) {
+                        const char* nx = body[i].t; const size_t ln = strlen(nx);
+                        if (len + 1 + ln > 62) break;
+                        if (in.measure) {
+                            const int wn = in.measure(in.measureCtx, nx);
+                            if (wn <= 0 || sumW + in.gapPx + wn > in.linePx) break;
+                            sumW += in.gapPx + wn;
+                        } else if (len > kCellW || ln > kCellW) break;
+                        u.k[u.w] = body[i].k[0]; ++u.w;
+                        snprintf(u.t + len, sizeof u.t - len, "%c%s", kPairSep, nx); len += 1 + ln;
+                        ++i; --left;
+                    }
+                }
+                merged[nm++] = u;
+            }
+            const unsigned reqLine = reqRow ? nbP : 0;   // the Requires line sits after the prop lines
+            Line req = reqRow ? body[reqLine] : Line();
+            for (unsigned i = 0; i < nm; i++) body[nStat + i] = merged[i];
+            nbP = nStat + nm;
+            if (reqRow) body[nbP] = req;
+        }
         const unsigned nP = nbP - nStat;
         if (nP <= L) {
             for (unsigned i = nStat; i < nbP; i++) push(body[i].t);
             if (reqRow) push(body[nbP].t);
             if (frees[0] && L - nP >= 1) push(frees);
         } else {
-            const unsigned keep = L > 0 ? L - 1 : 0;   // the last prop line is the kind-named tail
+            // the last prop line is the kind-named tail; "N props not compared" rides on it (one tail row), so its reserved line holds a prop
+            const unsigned fixedT = fixed - (notCmp ? 1u : 0u);
+            const unsigned A = fixedT < kBlockMaxLines ? kBlockMaxLines - fixedT : 0;   // lines for kept props + the tail
+            const unsigned keep = A > 0 ? A - 1 : 0;
             for (unsigned i = nStat; i < nStat + keep; i++) push(body[i].t);
             unsigned kw[4] = { 0, 0, 0, 0 };
-            for (unsigned i = nStat + keep; i < nbP; i++) kw[body[i].k] += body[i].w;
+            for (unsigned i = nStat + keep; i < nbP; i++) for (unsigned c = 0; c < body[i].w; c++) kw[body[i].k[c]] += 1;   // a packed line counts every row it holds
             const unsigned kinds = (kw[1] > 0) + (kw[2] > 0) + (kw[3] > 0);
             char t[96];
             if (kinds == 1) {
@@ -586,10 +710,11 @@ inline void compare(const CompareInput& in, CompareOut* out) {
                     if (kw[k] && n < sizeof t) { n += (unsigned)snprintf(t + n, sizeof t - n, k == 1 ? "%s%u changed" : (k == 2 ? "%s+%u" : "%s-%u"), sep, kw[k]); sep = ", "; }
                 }
             }
+            if (notCmp) { const size_t tl = strlen(t); snprintf(t + tl, sizeof t - tl, "%s%u not compared", kinds == 1 ? ", " : "; ", notCmp); }
             push(t);
             if (reqRow) push(body[nbP].t);
         }
-        if (notCmp) {
+        if (notCmp && nP <= L) {   // no overflow tail to ride on: its own line
             char t[40];
             if (notCmp == 1) snprintf(t, sizeof t, "1 prop not compared");
             else snprintf(t, sizeof t, "%u props not compared", notCmp);
