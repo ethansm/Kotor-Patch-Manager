@@ -1,6 +1,6 @@
 # Action Hotbar
 
-> **STATUS** Track: SHIPPABLE. Version 0.2.3-dev (matches manifest.toml).
+> **STATUS** Track: SHIPPABLE. Version 0.2.4-dev (matches manifest.toml).
 > **What it does / explores:** Ten on-screen slots on keys 1-0 for Force powers, feats, items and stances/forms, with an in-game editor and a hotbar per save.
 > **Requires:** save-events, hud-host and gui-input providers (manifest.toml:8); KOTOR II Steam (Aspyr) LAA build, sha256 `6A522E71...`; Kotor Patch Manager.
 > **Known limits:** Steam/Aspyr only. Engine glue in ActionHotbar.cpp has no host test. The 0.1.7-0.1.11 and auto-cast 0.2.0 in-game checks are not all confirmed.
@@ -126,7 +126,7 @@ Right-click a **spell** slot to turn auto-cast on. The slot frame gets a gold co
 
 Requests are at least 3 s apart. A failed read of the combat bit or the effect list counts as "do not fire".
 
-Saved per slot as the `@auto` suffix, e.g. `Bottom1=spell:8@auto`. Only spells take it: items, feats and other powers are refused with a warning. Turn the whole feature off with `[General] AutoCast=0`. Flagged slots also fire for party members you are not controlling (0.2.1-dev probe, `[General] AutoCastParty=0` limits it to the controlled character). A companion's cast that waits behind its follow-the-leader action is moved to the front of its queue (0.2.3-dev).
+Saved per slot as the `@auto` suffix, e.g. `Bottom1=spell:8@auto`. Only spells take it: items, feats and other powers are refused with a warning. Turn the whole feature off with `[General] AutoCast=0`. Flagged slots also fire for party members you are not controlling (0.2.1-dev probe, `[General] AutoCastParty=0` limits it to the controlled character). A companion's cast that waits behind its follow-the-leader action is moved to the front of its queue (0.2.3-dev). Party auto-cast failures are diagnosed in the log with a 90 s back-off before retrying, and unobserved outcomes are logged (0.2.4-dev).
 
 Status: built and unit-tested; not yet played in game.
 
